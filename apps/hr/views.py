@@ -1,4 +1,5 @@
 from apps.core.softdelete import SoftDeleteViewSetMixin
+from .weekly_off import weekly_off_name, weekly_off_weekday
 from rest_framework import viewsets, status, permissions
 from rest_framework.views import APIView
 from rest_framework.decorators import action
@@ -322,7 +323,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         for day_num in range(1, num_days + 1):
             curr_date = date(year, month, day_num)
             date_str = curr_date.isoformat()
-            is_sunday = curr_date.weekday() == 6
+            is_sunday = curr_date.weekday() == weekly_off_weekday()
             rec = record_map.get(date_str)
             h_name = holiday_map.get(date_str)
 
@@ -417,7 +418,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             selected_date = date.today()
 
         today = date.today()
-        is_sunday = selected_date.weekday() == 6
+        is_sunday = selected_date.weekday() == weekly_off_weekday()
         holiday = Holiday.objects.filter(holiday_date=selected_date).first()
 
         all_employees = User.objects.filter(is_active=True).order_by('id')
@@ -495,7 +496,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 late_mins = 0
                 is_missing = False
                 source = 'System'
-                remarks = 'Sunday'
+                remarks = weekly_off_name()
                 is_manual = False
             else:
                 status_val = 'Absent' if selected_date <= today else 'Upcoming'
@@ -636,7 +637,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             for day_num in range(1, num_days + 1):
                 curr_date = date(year, month, day_num)
                 d_str = curr_date.isoformat()
-                is_sun = curr_date.weekday() == 6
+                is_sun = curr_date.weekday() == weekly_off_weekday()
                 r = emp_records.get(d_str)
                 l = emp_leaves.get(d_str)
                 h = holidays.get(d_str)
@@ -855,7 +856,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         curr_date = start_date
         while curr_date <= end_date:
             day_name = curr_date.strftime('%A')
-            is_sunday = curr_date.weekday() == 6
+            is_sunday = curr_date.weekday() == weekly_off_weekday()
             h_name = holiday_map.get(curr_date)
             l_name = leave_map.get(curr_date)
             rec = rec_map.get(curr_date)
@@ -937,7 +938,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 lm = 0
                 is_missing = False
                 source = 'Shift Roster'
-                remarks = 'Sunday'
+                remarks = weekly_off_name()
                 weekly_off_count += 1
 
             else:
@@ -1129,7 +1130,7 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 'error': f"You already have an existing {overlapping.status} leave ({overlapping.leave_number}) overlapping from {overlapping.from_date} to {overlapping.to_date}."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Working days calculation (exclude Sundays & Holidays)
+        # 2. Working days calculation (exclude the weekly off & holidays)
         is_half_day = bool(data.get('isHalfDay') or data.get('is_half_day') or False)
         if is_half_day:
             calculated_days = 0.5
@@ -1138,7 +1139,7 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             working_days_count = 0
             holidays = set(Holiday.objects.filter(holiday_date__gte=from_dt, holiday_date__lte=to_dt).values_list('holiday_date', flat=True))
             while curr <= to_dt:
-                if curr.weekday() != 6 and curr not in holidays:
+                if curr.weekday() != weekly_off_weekday() and curr not in holidays:
                     working_days_count += 1
                 curr += timedelta(days=1)
             calculated_days = float(working_days_count)
@@ -1210,7 +1211,7 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         from datetime import timedelta
         curr = leave.from_date
         while curr <= leave.to_date:
-            if curr.weekday() != 6: # not Sunday
+            if curr.weekday() != weekly_off_weekday():  # not the weekly off
                 att_rec, _ = AttendanceRecord.objects.get_or_create(
                     employee_id=leave.employee_id,
                     date=curr,

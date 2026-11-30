@@ -14,6 +14,7 @@ from .views import (
     PunchMachineConfigViewSet, PunchLogViewSet, PunchMachineSyncView,
     BiometricEmployeeMappingViewSet,
 )
+from .letter_views import CompanyPolicyView, HRLetterViewSet
 
 router = DefaultRouter()
 router.register('designations', DesignationViewSet, basename='designation')
@@ -42,9 +43,11 @@ router.register('employee-appraisals', EmployeeAppraisalViewSet, basename='emplo
 router.register('punch-machine-configs', PunchMachineConfigViewSet, basename='punch-machine-config')
 router.register('punch-logs', PunchLogViewSet, basename='punch-log')
 router.register('biometric-mappings', BiometricEmployeeMappingViewSet, basename='biometric-mapping')
+router.register('letters', HRLetterViewSet, basename='hr-letter')
 
 urlpatterns = [
     path('employee-dashboard/', EmployeeDashboardView.as_view(), name='employee-dashboard'),
     path('punch-machine/sync/', PunchMachineSyncView.as_view(), name='punch-machine-sync'),
+    path('company-policy/', CompanyPolicyView.as_view(), name='company-policy'),
     path('', include(router.urls)),
 ]

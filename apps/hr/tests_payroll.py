@@ -27,7 +27,9 @@ class PayrollEngineTests(APITestCase):
         self.admin = U.objects.create_superuser(username='boss', password='x', email='a@b.c')
         self.client = APIClient()
         self.client.force_authenticate(self.admin)
-        PayrollSettings.load()
+        _s = PayrollSettings.load()
+        _s.weekly_off_day = 6  # these figures are worked out with Sunday off; the company default (Thursday) is covered in tests_company_rules
+        _s.save()
         self.emp = U.objects.create_user(id='EMP-T1', username='t1', password='x', first_name='Test', last_name='One', department_name='Production',
                                          designation='Welder', bank_name='SBI', bank_account_no='1234567890', bank_ifsc='SBIN0001')
         self.struct = SalaryStructure.objects.create(

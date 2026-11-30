@@ -284,6 +284,8 @@ class SalaryStructure(SoftDeleteModel):
     conveyance_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     medical_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     special_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    washing_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    bonus = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     gross_salary = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     employee_pf = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     employee_esi = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
@@ -355,6 +357,13 @@ class PayrollRecord(SoftDeleteModel):
     special_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     reimbursement_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
     other_earnings = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    washing_allowance = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    bonus = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    # recovery split of loan_advance_recovery, as printed on the salary slip
+    advance_recovery = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    due_loan_recovery = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    rasan_recovery = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)
+    work_hours = models.DecimalField(max_digits=8, decimal_places=2, default=0.0)  # hours on the biometric machine
     lop_deduction = models.DecimalField(max_digits=12, decimal_places=2, default=0.0)  # information only
     loan_recovery_detail = models.JSONField(default=list, blank=True)
     reimbursement_ids = models.JSONField(default=list, blank=True)
@@ -662,6 +671,8 @@ class PayrollSettings(models.Model):
     pt_slabs = models.JSONField(default=list, blank=True)
     ot_multiplier = models.DecimalField(max_digits=4, decimal_places=2, default=2)
     shift_hours = models.DecimalField(max_digits=4, decimal_places=1, default=8)
+    # Python weekday of the company weekly off: Monday=0 ... Thursday=3 ... Sunday=6 (company rule: Thursday)
+    weekly_off_day = models.IntegerField(default=3)
     unpaid_leave_keywords = models.CharField(max_length=255, default='unpaid,lwp,loss of pay,lop')
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -672,3 +683,30 @@ class PayrollSettings(models.Model):
             obj.pt_slabs = [{'upto': 5999, 'pt': 0}, {'upto': 8999, 'pt': 80}, {'upto': 11999, 'pt': 150}, {'upto': None, 'pt': 200}]
             obj.save()
         return obj
+
+
+class HRLetter(SoftDeleteModel):
+    """Offer / joining / experience letters issued to employees (numbered, kept for tracking, printed as PDF)."""
+    TYPE_CHOICES = [('offer', 'Offer Letter'), ('joining', 'Joining Letter'), ('experience', 'Experience Letter')]
+
+    id = models.CharField(max_length=64, primary_key=True)
+    letter_number = models.CharField(max_length=64, unique=True)
+    letter_type = models.CharField(max_length=20, choices=TYPE_CHOICES)
+    employee_id = models.CharField(max_length=64, blank=True, default='')
+    employee_name = models.CharField(max_length=150)
+    gender = models.CharField(max_length=20, blank=True, default='')
+    designation = models.CharField(max_length=150, blank=True, default='')
+    department = models.CharField(max_length=150, blank=True, default='')
+    letter_date = models.DateField()
+    effective_date = models.DateField(null=True, blank=True)  # joining / appointment date, or experience "from"
+    end_date = models.DateField(null=True, blank=True)        # experience "to"
+    include_rules = models.BooleanField(default=True)         # offer letter: attach Company Rules & Regulations
+    remarks = models.TextField(blank=True, default='')
+    created_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.letter_number} - {self.get_letter_type_display()} - {self.employee_name}'

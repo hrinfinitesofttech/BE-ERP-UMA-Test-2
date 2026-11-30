@@ -3,7 +3,7 @@ Payroll engine — real salary calculation from attendance, leave, overtime, loa
 
 Order of calculation for one employee-month:
   1. Day-by-day status (same priority HR sees on the attendance sheets):
-       attendance record > approved leave > public holiday > Sunday (weekly off) > Absent
+       attendance record > approved leave > public holiday > weekly off (company rule: Thursday) > Absent
   2. paid_days / LOP days  ->  pro-rata of every salary-structure component
   3. + approved overtime, + approved reimbursements, + manual adjustments
   4. PF, ESI (rounded up), Professional Tax, TDS (fixed monthly figure from the structure), loan EMI
@@ -20,6 +20,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.authentication.models import User
+from .weekly_off import weekly_off_weekday
 from .models import (
     AttendanceRecord, EmployeeAdvanceLoan, Holiday, LeaveRequest, OvertimeRecord, PayrollRecord, PayrollSettings,
     ReimbursementExpense, SalaryStructure,
@@ -120,7 +121,8 @@ def statutory(*, basic_earned, gross_earned, structure_gross, struct, settings, 
 def structure_figures(struct, settings=None):
     """Full-month figures stored on the SalaryStructure itself (what the employee gets with zero LOP, no OT)."""
     settings = settings or PayrollSettings.load()
-    gross = r2(D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance) + D(struct.special_allowance))
+    gross = r2(D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance) + D(struct.special_allowance)
+               + D(struct.washing_allowance) + D(struct.bonus))
     st = statutory(basic_earned=struct.basic_salary, gross_earned=gross, structure_gross=gross, struct=struct, settings=settings, tds=struct.tds_monthly)
     total_ded = st['pf_e'] + st['esi_e'] + st['pt'] + st['tds']
     return {
@@ -160,6 +162,7 @@ class MonthContext:
 
 def attendance_days(emp_id, ctx, settings, joined=None):
     unpaid_kw = [k.strip().lower() for k in (settings.unpaid_leave_keywords or '').split(',') if k.strip()]
+    weekly_off = weekly_off_weekday()
     out = {'paid': ZERO, 'lop': ZERO, 'present': ZERO, 'leave': ZERO, 'unpaid_leave': ZERO, 'weekly_off': ZERO, 'holiday': ZERO,
            'half': ZERO, 'late': 0, 'absent': ZERO, 'not_joined': ZERO, 'upcoming': ZERO}
     for day in range(1, ctx.n + 1):
@@ -215,7 +218,7 @@ def attendance_days(emp_id, ctx, settings, joined=None):
                 out['paid'] += 1; out['leave'] += 1
         elif d in ctx.holidays:
             out['paid'] += 1; out['holiday'] += 1
-        elif d.weekday() == 6:
+        elif d.weekday() == weekly_off:
             out['paid'] += 1; out['weekly_off'] += 1
         else:
             out['lop'] += 1; out['absent'] += 1
@@ -223,6 +226,16 @@ def attendance_days(emp_id, ctx, settings, joined=None):
 
 
 # ----------------------------------------------------------------- one employee
+def loan_kind(loan_type):
+    """Which column of the client's salary slip a recovery belongs to: Advance, Due Loan or Rasan (ration)."""
+    t = (loan_type or '').lower()
+    if 'rasan' in t or 'ration' in t:
+        return 'rasan'
+    if 'advance' in t:
+        return 'advance'
+    return 'loan'
+
+
 def _recovery_start(loan):
     s = (loan.recovery_start_month or '').strip()
     if s:
@@ -242,6 +255,7 @@ def compute_employee(user, struct, ctx, settings, existing=None):
     notes = []
     joined = parse_date_flex(user.joining_date)
     days = attendance_days(user.id, ctx, settings, joined)
+    work_hours = sum((D(r.total_hours) for (eid, _d), r in ctx.records.items() if eid == user.id), ZERO)
     n = Decimal(ctx.n)
     paid = days['paid']
     if paid > n:
@@ -253,8 +267,10 @@ def compute_employee(user, struct, ctx, settings, existing=None):
 
     basic, hra = earned(struct.basic_salary), earned(struct.hra)
     conv, med, spec = earned(struct.conveyance_allowance), earned(struct.medical_allowance), earned(struct.special_allowance)
-    struct_gross = D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance) + D(struct.special_allowance)
-    components = basic + hra + conv + med + spec
+    wash, bonus_e = earned(struct.washing_allowance), earned(struct.bonus)
+    struct_gross = (D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance)
+                    + D(struct.special_allowance) + D(struct.washing_allowance) + D(struct.bonus))
+    components = basic + hra + conv + med + spec + wash + bonus_e
     lop_amt = r2(struct_gross - D(struct_gross) * ratio) if struct_gross else ZERO
 
     # overtime (approved only)
@@ -284,6 +300,7 @@ def compute_employee(user, struct, ctx, settings, existing=None):
     # loans / advances
     loan_total = ZERO
     loan_detail = []
+    kind_total = {'advance': ZERO, 'loan': ZERO, 'rasan': ZERO}
     for ln in EmployeeAdvanceLoan.objects.filter(employee_id=user.id, status='Active'):
         if D(ln.outstanding_balance) <= 0:
             continue
@@ -292,7 +309,9 @@ def compute_employee(user, struct, ctx, settings, existing=None):
         amt = min(D(ln.emi_amount), D(ln.outstanding_balance))
         if amt > 0:
             loan_total += amt
-            loan_detail.append({'loanId': ln.id, 'loanNumber': ln.loan_number, 'amount': float(amt)})
+            kind = loan_kind(ln.loan_type)
+            kind_total[kind] += amt
+            loan_detail.append({'loanId': ln.id, 'loanNumber': ln.loan_number, 'amount': float(amt), 'kind': kind})
 
     total_ded = r2(st['pf_e'] + st['esi_e'] + st['pt'] + st['tds'] + loan_total + other_ded)
     net = r2(gross + reimb - total_ded)
@@ -318,7 +337,9 @@ def compute_employee(user, struct, ctx, settings, existing=None):
         loss_of_pay_days=r1(days['lop'] + days['not_joined'] + days['upcoming']), paid_days=r1(paid),
         weekly_offs=r1(days['weekly_off']), holidays=r1(days['holiday']), half_days=r1(days['half']), late_days=days['late'],
         overtime_hours=r2(ot_hours), basic_salary=basic, hra=hra, conveyance_allowance=conv, medical_allowance=med,
-        special_allowance=spec, allowances=r2(conv + med + spec), overtime_amount=ot_amount, other_earnings=r2(other_earn),
+        special_allowance=spec, washing_allowance=wash, bonus=bonus_e, allowances=r2(conv + med + spec), overtime_amount=ot_amount,
+        other_earnings=r2(other_earn), work_hours=r2(work_hours),
+        advance_recovery=r2(kind_total['advance']), due_loan_recovery=r2(kind_total['loan']), rasan_recovery=r2(kind_total['rasan']),
         reimbursement_amount=reimb, gross_earnings=gross, pf_deduction=st['pf_e'], esi_deduction=st['esi_e'], pt_deduction=st['pt'],
         tds_deduction=st['tds'], loan_advance_recovery=r2(loan_total), other_deductions=r2(other_ded), total_deductions=total_ded,
         net_salary=net, employer_pf=st['pf_r'], employer_esi=st['esi_r'], total_ctc=r2(gross + st['pf_r'] + st['esi_r']),

@@ -17,6 +17,7 @@ from apps.core.views import (
     NotificationViewSet,
 )
 from apps.core.deleted_views import DeletedRecordsView
+from apps.hr.letter_views import CompanyPolicyView, HRLetterViewSet
 from apps.core.system_views import SystemHealthView, SystemDeployView, SystemClearDataView
 from apps.crm.views import (
     LeadViewSet,
@@ -325,6 +326,7 @@ api_router.register(r'employee-promotions', EmployeePromotionViewSet, basename='
 api_router.register(r'employee-exits', EmployeeExitViewSet, basename='employee-exit')
 api_router.register(r'employee-appraisals', EmployeeAppraisalViewSet, basename='employee-appraisal')
 api_router.register(r'appraisals', EmployeeAppraisalViewSet, basename='appraisal')
+api_router.register(r'hr-letters', HRLetterViewSet, basename='hr-letters')
 
 # Accounting & Finance
 api_router.register(r'financial-years', FinancialYearViewSet, basename='financial-year')
@@ -369,6 +371,7 @@ urlpatterns = [
     path('api/job-360/', Job360APIView.as_view(), name='api-job-360-query'),
     path('api/hr/employee-dashboard/', EmployeeDashboardView.as_view(), name='api-hr-employee-dashboard'),
     path('api/employee-dashboard/', EmployeeDashboardView.as_view(), name='api-employee-dashboard'),
+    path('api/company-policy/', CompanyPolicyView.as_view(), name='api-company-policy'),
 
     # Modular Namespaced URLs (mounted before the root convenience router so
     # that prefixes like api/projects/* are not swallowed by its <pk> routes)

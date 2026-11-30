@@ -1,4 +1,5 @@
 from apps.core.softdelete import SoftDeleteViewSetMixin
+import calendar
 import csv
 import io
 from datetime import date
@@ -16,7 +17,7 @@ from apps.core.rbac_permissions import is_admin, is_super_admin
 
 from . import payroll_engine as eng
 from .models import (
-    AttendanceRegularization, LeaveRequest, OvertimeRecord, PayrollRecord, PayrollSettings, SalaryStructure,
+    AttendanceRegularization, EmployeeAdvanceLoan, LeaveRequest, OvertimeRecord, PayrollRecord, PayrollSettings, SalaryStructure,
 )
 from .payslip_pdf import build_payslip, build_zip, safe_name
 from .serializers import PayrollRecordSerializer, SalaryStructureSerializer
@@ -33,10 +34,10 @@ def _company():
     except Exception:
         c = None
     if not c:
-        return {'name': 'UMA TECHNO FAB', 'address': '', 'contact': ''}
+        return {'name': 'UMA TECHNO FAB', 'address': '', 'contact': '', 'phone': '', 'website': '', 'email': ''}
     addr = ', '.join(x for x in [c.address, c.city, c.state, c.pincode] if x)
     contact = ' | '.join(x for x in [f'Ph: {c.phone}' if c.phone else '', c.email, f'GSTIN: {c.gstin}' if c.gstin else '', f'PAN: {c.pan}' if c.pan else ''] if x)
-    return {'name': c.company_name, 'address': addr, 'contact': contact}
+    return {'name': c.company_name, 'address': addr, 'contact': contact, 'phone': c.phone or '', 'website': c.website or '', 'email': c.email or ''}
 
 
 def _period_or_400(request):
@@ -426,6 +427,76 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 return Response({'error': 'Professional tax slabs must be a list whose last slab has no upper limit.'}, status=400)
             s.save()
         return Response({f: getattr(s, f) for f in fields})
+
+    # ------------------------------------------------------------- salary register (the company's monthly salary sheet)
+    @action(detail=False, methods=['get'], url_path='register')
+    def register(self, request):
+        """
+        The monthly salary sheet as the company keeps it: No, Name, Salary, Present Day, Working Hours, Net Salary,
+        Advance, Rasan, Salary, Total Loan, Due Loan, Pending Loan, Net Salary, Payable Salary, Remarks.
+        Grouped by the employee's work location (unit); ?location=<unit> filters one unit.
+        """
+        denied = self._guard(request)
+        if denied:
+            return denied
+        period, err = _period_or_400(request)
+        if err:
+            return err
+        y, m = (int(x) for x in period.split('-'))
+        last_day = date(y, m, calendar.monthrange(y, m)[1])
+        want = (request.query_params.get('location') or '').strip().lower()
+
+        recs = list(PayrollRecord.objects.filter(period_ym=period).order_by('employee_name', 'employee_id'))
+        ids = [r.employee_id for r in recs]
+        users = {u.id: u for u in User.objects.filter(id__in=ids)}
+        structs = eng.active_structures(last_day)
+        loans = {}
+        for ln in EmployeeAdvanceLoan.objects.filter(employee_id__in=ids, status='Active'):
+            if eng.loan_kind(ln.loan_type) == 'loan':
+                loans.setdefault(ln.employee_id, []).append(ln)
+
+        def f(v):
+            return float(Decimal(str(v or 0)))
+
+        rows, locations = [], {}
+        for r in recs:
+            u = users.get(r.employee_id)
+            loc = ((getattr(u, 'work_location', '') or '').strip()) or 'Unit'
+            locations[loc] = locations.get(loc, 0) + 1
+            if want and loc.lower() != want:
+                continue
+            st = structs.get(r.employee_id)
+            monthly = (f(st.basic_salary) + f(st.hra) + f(st.conveyance_allowance) + f(st.medical_allowance) + f(st.special_allowance)
+                       + f(st.washing_allowance) + f(st.bonus)) if st else f(r.basic_salary) + f(r.hra) + f(r.allowances)
+            adv, ras, due = f(r.advance_recovery), f(r.rasan_recovery), f(r.due_loan_recovery)
+            # records made before the split only know the combined figure: show it under Due Loan
+            rest = f(r.loan_advance_recovery) - (adv + ras + due)
+            if rest > 0:
+                due += rest
+            my_loans = loans.get(r.employee_id, [])
+            total_loan = sum(f(l.sanctioned_amount) for l in my_loans)
+            pending = max(0.0, sum(f(l.outstanding_balance) for l in my_loans) - due)
+            earned = f(r.gross_earnings)
+            net = f(r.net_salary)
+            rows.append({
+                'recordId': r.id, 'employeeId': r.employee_id, 'name': r.employee_name, 'department': r.department,
+                'designation': r.designation, 'location': loc, 'status': r.status,
+                'salary': round(monthly, 2), 'presentDay': f(r.present_days), 'paidDays': f(r.paid_days),
+                'workingHours': f(r.work_hours), 'netSalary1': round(earned, 2), 'advance': adv, 'rasan': ras,
+                'salary2': round(earned - adv - ras, 2), 'totalLoan': round(total_loan, 2), 'dueLoan': due,
+                'pendingLoan': round(pending, 2), 'netSalary2': round(net, 2), 'payableSalary': float(round(net)),
+                'remarks': r.remarks or ('; '.join(r.calc_notes or [])[:160]),
+            })
+        for i, row in enumerate(rows, 1):
+            row['no'] = i
+        keys = ['salary', 'presentDay', 'paidDays', 'workingHours', 'netSalary1', 'advance', 'rasan', 'salary2', 'totalLoan', 'dueLoan',
+                'pendingLoan', 'netSalary2', 'payableSalary']
+        totals = {k: round(sum(r[k] for r in rows), 2) for k in keys}
+        company = _company()
+        return Response({
+            'period': period, 'label': eng.period_label(y, m), 'company': company.get('name', ''), 'rows': rows, 'totals': totals,
+            'locations': [{'name': k, 'count': v} for k, v in sorted(locations.items())],
+        })
 
     # ------------------------------------------------------------- documents
     @action(detail=True, methods=['get'], url_path='payslip-pdf')
