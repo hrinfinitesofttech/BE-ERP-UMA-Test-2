@@ -381,7 +381,7 @@ class AccountingDashboardMetricsView(APIView):
             if exp.expense_date:
                 key = f"{exp.expense_date.year}-{exp.expense_date.month:02d}"
                 if key in month_map:
-                    month_map[key]['Expense'] += float(exp.amount or 0.0)
+                    month_map[key]['Expense'] += float(exp.grand_total or 0.0)
 
         receipts = list(CustomerReceipt.objects.all())
         for r in receipts:
@@ -456,7 +456,7 @@ class AccountingDashboardMetricsView(APIView):
         exp_categories = {}
         for exp in expense_entries:
             cat = exp.category or 'General Overhead'
-            exp_categories[cat] = exp_categories.get(cat, 0.0) + float(exp.amount or 0.0)
+            exp_categories[cat] = exp_categories.get(cat, 0.0) + float(exp.grand_total or 0.0)
 
         pi_total = sum(float(inv.taxable_amount or inv.grand_total or 0.0) for inv in purchase_invoices)
         if pi_total > 0:
