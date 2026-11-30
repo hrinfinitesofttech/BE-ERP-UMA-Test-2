@@ -1443,6 +1443,120 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         quotation.save(update_fields=update_fields)
         return Response(QuotationSerializer(quotation).data)
 
+    @action(detail=True, methods=['post'], url_path='update-full')
+    def update_full(self, request, pk=None):
+        """Edit a whole quotation in place: customer / contact / dates plus every item and the commercial text of
+        one revision (any status). Amounts and totals are always recalculated here; price must stay above zero."""
+        quotation = self.get_object()
+        data = request.data
+
+        def g(d, *keys, default=None):
+            for k in keys:
+                if k in d and d[k] is not None:
+                    return d[k]
+            return default
+
+        def num(v, default=0.0):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return default
+
+        rev_no = g(data, 'revision_number', 'revisionNumber') or quotation.current_revision
+        revisions = list(quotation.revisions or [])
+        rev = next((r for r in revisions if isinstance(r, dict) and
+                    (r.get('revision_number') or r.get('revisionNumber')) == rev_no), None)
+        if rev is None:
+            return Response({'error': f'Revision {rev_no} not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        incoming = g(data, 'items')
+        if not isinstance(incoming, list) or not incoming:
+            return Response({'error': 'At least one item is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        items, problems, sub, tax_total = [], [], 0.0, 0.0
+        for pos, inc in enumerate(incoming):
+            if not isinstance(inc, dict):
+                continue
+            name = str(g(inc, 'product_name', 'productName', default='') or '').strip()
+            qty = num(g(inc, 'quantity', 'qty'))
+            rate = num(g(inc, 'rate', 'unit_rate', 'unitRate'))
+            disc = num(g(inc, 'discount_percent', 'discountPercent'))
+            gst = num(g(inc, 'tax_percent', 'taxPercent'), 18.0)
+            label = name or f'item {pos + 1}'
+            if not name:
+                problems.append(f'item {pos + 1}: machine / item name is required')
+            if qty <= 0:
+                problems.append(f'{label}: quantity must be greater than zero')
+            if rate <= 0:
+                problems.append(f'{label}: price (unit rate) is mandatory')
+            if not (0 <= disc <= 100) or gst < 0:
+                problems.append(f'{label}: discount must be 0-100 and GST cannot be negative')
+            base = qty * rate * (1 - disc / 100)
+            tax = base * gst / 100
+            sub += base
+            tax_total += tax
+            item = {k: v for k, v in inc.items() if k not in ('productName', 'discountPercent', 'taxPercent', 'unitRate', 'descriptionLines')}
+            item.update({'id': g(inc, 'id') or f'item-{pos + 1}', 'product_name': name, 'quantity': qty, 'rate': rate,
+                         'discount_percent': disc, 'tax_percent': gst, 'amount': round(base + tax)})
+            lines = g(inc, 'description_lines', 'descriptionLines')
+            if isinstance(lines, list):
+                item['description_lines'] = [str(x) for x in lines]
+            items.append(item)
+        if problems:
+            return Response({'error': 'Quotation not saved: ' + '; '.join(problems), 'problems': problems},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        grand = round(sub + tax_total)
+
+        def put(d, snake, value):
+            camel = ''.join(w if i == 0 else w.capitalize() for i, w in enumerate(snake.split('_')))
+            d.pop(camel, None)
+            d[snake] = value
+
+        put(rev, 'items', items)
+        for snake in ('technical_specs', 'scope_of_supply', 'exclusions', 'payment_terms', 'delivery_time', 'warranty',
+                      'terms_and_conditions', 'notes'):
+            camel = ''.join(w if i == 0 else w.capitalize() for i, w in enumerate(snake.split('_')))
+            if snake in data or camel in data:
+                put(rev, snake, str(g(data, snake, camel, default='') or ''))
+        if g(data, 'revision_date', 'revisionDate'):
+            rev['date'] = g(data, 'revision_date', 'revisionDate')
+        put(rev, 'sub_total', round(sub))
+        put(rev, 'tax_amount', round(tax_total))
+        put(rev, 'grand_total', grand)
+        quotation.revisions = revisions
+
+        update_fields = ['revisions', 'updated_at']
+        for field in ('customer_name', 'contact_person', 'contact_mobile', 'contact_email', 'date', 'valid_until',
+                      'customer_id', 'sales_person_name'):
+            camel = ''.join(w if i == 0 else w.capitalize() for i, w in enumerate(field.split('_')))
+            val = g(data, field, camel)
+            if val is not None and (field != 'customer_name' or str(val).strip()):
+                setattr(quotation, field, str(val).strip() if isinstance(val, str) else val)
+                update_fields.append(field)
+
+        if (quotation.current_revision or '') == rev_no:
+            quotation.items = items
+            quotation.subtotal = round(sub)
+            quotation.tax_amount = round(tax_total)
+            quotation.total_amount = grand
+            quotation.grand_total = grand
+            quotation.machine_product = (items[0].get('product_name') or '')[:200]
+            update_fields += ['items', 'subtotal', 'tax_amount', 'total_amount', 'grand_total', 'machine_product']
+            try:
+                import json as _json
+                summary = _json.loads(quotation.latest_summary) if quotation.latest_summary else {}
+                if isinstance(summary, dict):
+                    snake_summary = 'grand_total' in summary or 'machine_product' in summary
+                    summary['grand_total' if snake_summary else 'grandTotal'] = grand
+                    summary['machine_product' if snake_summary else 'machineProduct'] = quotation.machine_product
+                    quotation.latest_summary = _json.dumps(summary)
+                    update_fields.append('latest_summary')
+            except Exception:
+                pass
+        quotation.save(update_fields=list(dict.fromkeys(update_fields)))
+        return Response(QuotationSerializer(quotation).data)
+
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
         for k in ['rejection_reason', 'notes', 'machine_product', 'approved_by', 'contact_person', 'contact_mobile', 'contact_email', 'sales_person_id', 'sales_person_name']:
