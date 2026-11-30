@@ -273,3 +273,21 @@ class MasterTask(SoftDeleteModel):
         return f"{self.task_name} ({self.department})"
 
 
+
+
+class ProjectPlanningRecordStore(SoftDeleteModel):
+    """A project's production plan (task list with department, people, dates, status and progress) exactly as the
+    Project Planning / Production screens keep it. Before this, the plan lived only in the browser that made it."""
+    id = models.CharField(max_length=64, primary_key=True)
+    planning_number = models.CharField(max_length=64, blank=True, default='')
+    project_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    data = models.JSONField(default=dict, blank=True)
+    updated_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return self.planning_number or self.id

@@ -485,6 +485,12 @@ class ProductionCompletion(SoftDeleteModel):
     qc_inspector_name = models.CharField(max_length=128, blank=True)
     certificate_number = models.CharField(max_length=128, blank=True)
     equipment_serial_number = models.CharField(max_length=128, blank=True)
+    # the in-process cum final inspection report (F - QAS - 02) as filled on the Completion screen
+    customer_name = models.CharField(max_length=255, blank=True, default='')
+    doc_no = models.CharField(max_length=64, blank=True, default='')
+    inspection_by = models.CharField(max_length=128, blank=True, default='')
+    inspection_rows = models.JSONField(default=list, blank=True)
+    inspection_report = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

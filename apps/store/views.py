@@ -43,6 +43,20 @@ from .serializers import (
 )
 
 
+
+def _both_cases(d):
+    """Item lines arrive with their keys turned into snake_case by the camelCase parser (accepted_quantity), but the
+    code below reads camelCase (acceptedQuantity). Give every line both spellings, so quantities are never read as 0
+    (a GRN used to add NO stock because of this)."""
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    for k, v in d.items():
+        if isinstance(k, str) and '_' in k:
+            parts = k.split('_')
+            out.setdefault(parts[0] + ''.join(x[:1].upper() + x[1:] for x in parts[1:]), v)
+    return out
+
 class ItemCategoryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = ItemCategory.objects.all().order_by('-id')
     serializer_class = ItemCategorySerializer
@@ -388,6 +402,7 @@ class GoodsReceiptNoteViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
             # Update Stock Balance, Item Master, and Ledger for accepted items
             for itm in (grn.items or []):
+                itm = _both_cases(itm)
                 item_code = str(itm.get('itemCode') or itm.get('item_code') or itm.get('partNumber') or 'ITM-01')
                 raw_name = str(itm.get('itemName') or itm.get('item_name') or itm.get('description') or item_code)
                 clean_name = raw_name.split(' (')[0].strip()
@@ -449,7 +464,40 @@ class GoodsReceiptNoteViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                     }
                 )
 
+            _update_po_receipt_status(grn)
             return Response(GoodsReceiptNoteSerializer(grn).data, status=status.HTTP_201_CREATED)
+
+
+def _update_po_receipt_status(grn):
+    """After a GRN the purchase order shows how much has arrived: 'Partially Received' or 'Received'."""
+    try:
+        from apps.purchase.models import PurchaseOrder
+        po = None
+        if grn.po_id:
+            po = PurchaseOrder.objects.filter(Q(id=grn.po_id) | Q(po_number=grn.po_id)).first()
+        if not po and grn.po_number:
+            po = PurchaseOrder.objects.filter(Q(po_number=grn.po_number) | Q(id=grn.po_number)).first()
+        if not po:
+            return
+        def code(x):
+            x = _both_cases(x)
+            return str(x.get('itemCode') or x.get('partNumber') or x.get('itemName') or '').strip().lower()
+        ordered = {}
+        for it in (po.items or []):
+            it = _both_cases(it)
+            ordered[code(it)] = ordered.get(code(it), 0) + float(it.get('orderedQuantity') or it.get('quantity') or 0)
+        received = {}
+        for g in GoodsReceiptNote.objects.filter(Q(po_number=po.po_number) | Q(po_id=po.id)):
+            for it in (g.items or []):
+                it = _both_cases(it)
+                received[code(it)] = received.get(code(it), 0) + float(it.get('acceptedQuantity') or it.get('receivedQuantity') or it.get('quantity') or 0)
+        if not ordered:
+            return
+        full = all(received.get(k, 0) >= q for k, q in ordered.items() if q > 0)
+        po.status = 'Received' if full else 'Partially Received'
+        po.save(update_fields=['status'])
+    except Exception:
+        pass  # never block the GRN itself
 
 
 class QCInspectionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -646,6 +694,7 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                     itm = {}
             if not isinstance(itm, dict):
                 continue
+            itm = _both_cases(itm)
             item_code = itm.get('itemCode') or itm.get('item_code') or itm.get('itemId') or itm.get('item_id') or ''
             item_code_clean = str(item_code).strip()
             qty = float(itm.get('issuedQty') or itm.get('issued_qty') or itm.get('issuedQuantity') or itm.get('issued_quantity') or itm.get('quantity') or 0)
@@ -759,6 +808,7 @@ class MaterialReturnViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         # Validate that return quantity does not exceed issued quantity
         for itm in (data.get('items') or []):
+            itm = _both_cases(itm)
             item_code = itm.get('itemCode') or itm.get('item_code') or 'Item'
             qty = float(itm.get('returnQty') or itm.get('returnQuantity') or itm.get('quantity', 0))
             issued = float(itm.get('issuedQty') or itm.get('issuedQuantity', 0))
@@ -774,6 +824,7 @@ class MaterialReturnViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         # Inward usable returned material back into Stock Balance and log in Stock Ledger
         for itm in (ret.items or []):
+            itm = _both_cases(itm)
             item_code = itm.get('itemCode') or itm.get('item_code')
             qty = float(itm.get('returnQty') or itm.get('returnQuantity') or itm.get('quantity', 0))
             rate = float(itm.get('unitPrice') or itm.get('unitRate') or itm.get('standardCost', 0))
@@ -873,6 +924,7 @@ class StockTransferViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         # Update stock balances: deduct from source warehouse, add to destination warehouse
         for itm in (trn.items or []):
+            itm = _both_cases(itm)
             item_code = itm.get('itemCode') or itm.get('item_code')
             qty = float(itm.get('quantity') or 0)
             if not item_code or qty <= 0:

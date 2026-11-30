@@ -1736,6 +1736,8 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if payload_revs and not revs:
             revs = payload_revs
 
+        from apps.core.keys import both_cases
+        revs = both_cases(revs) if isinstance(revs, list) else revs   # stored revision keys are snake_case
         active_rev = None
         for r in revs:
             if isinstance(r, dict) and str(r.get('revisionNumber') or '').strip().lower() == cur_rev_num.lower():
@@ -2221,6 +2223,8 @@ Web: www.umatechnofab.com
                     revs = json.loads(revs)
                 except Exception:
                     revs = []
+            from apps.core.keys import both_cases
+            revs = both_cases(revs) if isinstance(revs, list) else revs
             if target_rev:
                 for r in revs:
                     if isinstance(r, dict) and str(r.get('revisionNumber') or '').strip().lower() == str(target_rev).strip().lower():
@@ -2312,7 +2316,8 @@ class CustomerPOViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         tax_amount = 0
         total_amount = po.po_value
         if quotation and quotation.revisions:
-            latest_rev = quotation.revisions[-1]
+            from apps.core.keys import both_cases
+            latest_rev = both_cases(quotation.revisions[-1])
             items = latest_rev.get('items', [])
             total_amount = latest_rev.get('subTotal', po.po_value)
             tax_amount = latest_rev.get('taxAmount', 0)

@@ -117,6 +117,14 @@ class SupplierQuotation(SoftDeleteModel):
     delivery_lead_time = models.CharField(max_length=100, blank=True, default='')
     payment_terms = models.CharField(max_length=200, blank=True, default='')
     status = models.CharField(max_length=50, default='received')
+    # what the purchase screen records (these were shown as fixed placeholder values before)
+    supplier_quotation_ref = models.CharField(max_length=100, blank=True, default='')
+    rfq_number = models.CharField(max_length=64, blank=True, default='')
+    delivery_terms = models.CharField(max_length=200, blank=True, default='')
+    lead_time_days = models.IntegerField(default=0)
+    technical_status = models.CharField(max_length=50, blank=True, default='')
+    recorded_by = models.CharField(max_length=150, blank=True, default='')
+    approved_by = models.CharField(max_length=150, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

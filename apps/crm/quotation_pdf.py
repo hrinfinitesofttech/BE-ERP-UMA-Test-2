@@ -98,6 +98,8 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             revs = json.loads(revs)
         except Exception:
             revs = []
+    from apps.core.keys import both_cases
+    revs = both_cases(revs) if isinstance(revs, list) else revs   # stored keys are snake_case (payment_terms)
 
     if not active_revision and revs:
         for r in revs:
@@ -107,7 +109,7 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         if not active_revision and isinstance(revs[-1], dict):
             active_revision = revs[-1]
 
-    active_rev = active_revision or {}
+    active_rev = both_cases(active_revision or {})
 
     # Revision-specific metadata
     rev_date = active_rev.get('date') or date_str
@@ -127,6 +129,7 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             items = json.loads(items)
         except Exception:
             items = []
+    items = both_cases(items) if isinstance(items, list) else items
 
     # Financials
     subtotal = 0.0

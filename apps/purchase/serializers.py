@@ -343,6 +343,18 @@ class SupplierQuotationSerializer(serializers.ModelSerializer):
             data['delivery_lead_time'] = data.pop('deliveryLeadTime')
         if 'additionalCharges' in data and 'additional_charges' not in data:
             data['additional_charges'] = data.pop('additionalCharges')
+        for camel, snake in (('supplierQuotationRef', 'supplier_quotation_ref'), ('supplierQuotationNumber', 'supplier_quotation_ref'),
+                             ('rfqNumber', 'rfq_number'), ('deliveryTerms', 'delivery_terms'), ('leadTimeDays', 'lead_time_days'),
+                             ('technicalStatus', 'technical_status'), ('recordedBy', 'recorded_by'), ('approvedBy', 'approved_by')):
+            if camel in data and snake not in data:
+                data[snake] = data.pop(camel)
+            elif camel in data:
+                data.pop(camel)
+        if 'lead_time_days' in data:
+            try:
+                data['lead_time_days'] = int(float(data['lead_time_days'] or 0))
+            except (TypeError, ValueError):
+                data['lead_time_days'] = 0
         return super().to_internal_value(data)
 
     def to_representation(self, instance):
@@ -351,10 +363,10 @@ class SupplierQuotationSerializer(serializers.ModelSerializer):
             'id': ret.get('id'),
             'quotationNumber': ret.get('quotation_number', ''),
             'rfqId': ret.get('rfq_id', ''),
-            'rfqNumber': ret.get('rfq_id', ''),
+            'rfqNumber': ret.get('rfq_number') or ret.get('rfq_id', ''),
             'supplierId': ret.get('supplier_id', ''),
             'supplierName': ret.get('supplier_name', ''),
-            'supplierQuotationRef': ret.get('quotation_number', ''),
+            'supplierQuotationRef': ret.get('supplier_quotation_ref') or ret.get('quotation_number', ''),
             'quotationDate': ret.get('date', ''),
             'validityDate': ret.get('valid_until', ''),
             'items': ret.get('items') or [],
@@ -363,11 +375,12 @@ class SupplierQuotationSerializer(serializers.ModelSerializer):
             'taxTotal': ret.get('tax_amount', 0),
             'grandTotal': ret.get('grand_total', 0),
             'paymentTerms': ret.get('payment_terms', ''),
-            'deliveryTerms': 'FOR Destination',
-            'leadTimeDays': 7,
+            'deliveryTerms': ret.get('delivery_terms') or '',
+            'leadTimeDays': ret.get('lead_time_days') or 0,
             'status': ret.get('status', 'Received'),
-            'technicalStatus': 'Compliant',
-            'recordedBy': 'Purchase Officer',
+            'technicalStatus': ret.get('technical_status') or '',
+            'recordedBy': ret.get('recorded_by') or '',
+            'approvedBy': ret.get('approved_by') or '',
             'createdAt': ret.get('created_at', ''),
         }
 
@@ -428,6 +441,18 @@ class SupplierSerializer(UniversalModelSerializerMixin, serializers.ModelSeriali
             data['mobile'] = data.get('phone') or ''
         if not data.get('id'):
             data['id'] = data.get('vendor_code') or f"SUP-{int(datetime.now().timestamp())}"
+        if self.instance is None:
+            # a new supplier must never fail because the screen guessed a code that is already used (e.g. after a delete,
+            # or two suppliers added in the same second): give it the next free SUP-YYYY-NNN instead
+            taken = lambda v: Supplier.all_objects.filter(id=v).exists() or Supplier.all_objects.filter(vendor_code=v).exists()
+            if taken(data['id']) or taken(data['vendor_code']):
+                n, year = Supplier.all_objects.count() + 1, datetime.now().year
+                while taken(f"SUP-{year}-{n:03d}"):
+                    n += 1
+                code = f"SUP-{year}-{n:03d}"
+                data['id'] = data['vendor_code'] = code
+                if data.get('supplier_code') in ('', None) or taken(data.get('supplier_code')):
+                    data['supplier_code'] = code
         return super().to_internal_value(data)
 
     def to_representation(self, instance):

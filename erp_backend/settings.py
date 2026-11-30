@@ -97,6 +97,7 @@ AUTH_USER_MODEL = 'authentication.User'
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'django.middleware.gzip.GZipMiddleware',  # lists such as attendance / stock are MBs of JSON: ~10x smaller on the wire
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -128,8 +129,17 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        # wait up to 30 s for another request's write instead of failing with "database is locked" after 5 s
+        # (a screen often saves a project and its 16 planning stages at the same moment)
+        'OPTIONS': {'timeout': 30},
     }
 }
+# Writes take the database lock at the start of the transaction. With the default (deferred) mode two requests that
+# both read-then-write deadlock and one fails at once with "database is locked" (seen when a screen saves several
+# records together). Supported from Django 5.1.
+import django as _django  # noqa: E402
+if _django.VERSION >= (5, 1):
+    DATABASES['default']['OPTIONS']['transaction_mode'] = 'IMMEDIATE'
 
 AUTH_PASSWORD_VALIDATORS = [
     {

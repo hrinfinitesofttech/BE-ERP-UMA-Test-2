@@ -12,12 +12,34 @@ BLUE = colors.HexColor('#1B3F73')
 ORANGE = colors.HexColor('#E67E22')
 
 
+_logo_bytes = None
+
+
+def _small_logo():
+    """The logo is 1024px wide (300 KB) but prints ~35 mm wide: shrink it once so every PDF is small and quick."""
+    global _logo_bytes
+    if _logo_bytes is None:
+        import io
+        try:
+            from PIL import Image as PILImage
+            im = PILImage.open(LOGO_PATH).convert('RGBA')
+            im.thumbnail((420, 420))
+            buf = io.BytesIO()
+            im.save(buf, 'PNG', optimize=True)
+            _logo_bytes = buf.getvalue()
+        except Exception:
+            _logo_bytes = LOGO_PATH.read_bytes()
+    return _logo_bytes
+
+
 def logo(width_mm=34):
     """The UMA Techno Fab logo as a flowable, or None when the file is missing (the PDF is still produced)."""
     try:
-        iw, ih = ImageReader(str(LOGO_PATH)).getSize()
+        import io
+        data = _small_logo()
+        iw, ih = ImageReader(io.BytesIO(data)).getSize()
         w = width_mm * mm
-        img = Image(str(LOGO_PATH), width=w, height=w * ih / iw)
+        img = Image(io.BytesIO(data), width=w, height=w * ih / iw)
         img.hAlign = 'LEFT'
         return img
     except Exception:

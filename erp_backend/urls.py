@@ -2,6 +2,7 @@
 URL configuration for erp_backend project.
 """
 
+from . import batch_views
 from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
@@ -201,6 +202,8 @@ api_router.register(r'activities', ActivityViewSet, basename='activity')
 api_router.register(r'projects', ProjectJobMasterViewSet, basename='project')
 api_router.register(r'project-jobs', ProjectJobMasterViewSet, basename='project-job')
 api_router.register(r'planning-stages', ProjectPlanningStageViewSet, basename='planning-stage')
+from apps.projects.planning_record_views import ProjectPlanningRecordViewSet  # noqa: E402
+api_router.register(r'planning-records', ProjectPlanningRecordViewSet, basename='planning-record')
 api_router.register(r'project-milestones', ProjectMilestoneViewSet, basename='project-milestone')
 api_router.register(r'project-tasks', ProjectTaskViewSet, basename='project-task')
 api_router.register(r'master-tasks', MasterTaskViewSet, basename='master-task')
@@ -363,6 +366,7 @@ urlpatterns = [
     path('api/auth/change-password/', ChangePasswordView.as_view(), name='api-change-password'),
     path('api/company/', CompanySettingView.as_view(), name='api-company'),
     path('api/deleted-records/', DeletedRecordsView.as_view(), name='api-deleted-records'),
+    path('api/batch/', batch_views.batch, name='api-batch'),
     path('api/health/', SystemHealthView.as_view(), name='api-health'),
     path('api/system/health/', SystemHealthView.as_view(), name='api-system-health'),
     path('api/system/deploy/', SystemDeployView.as_view(), name='api-system-deploy'),

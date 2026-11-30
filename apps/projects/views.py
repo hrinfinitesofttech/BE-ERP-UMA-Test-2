@@ -58,6 +58,12 @@ STANDARD_16_STAGE_DEFINITIONS = [
 
 
 def auto_generate_16_stages(project_id):
+    from django.db import transaction
+    with transaction.atomic():   # all 16 stages or none: one write, no half-made plan if the database is busy
+        return _generate_16_stages(project_id)
+
+
+def _generate_16_stages(project_id):
     created_stages = []
     for s in STANDARD_16_STAGE_DEFINITIONS:
         stage_id = f"stg-{project_id.lower()}-{s['num']:02d}"

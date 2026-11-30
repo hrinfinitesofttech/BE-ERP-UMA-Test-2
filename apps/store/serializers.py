@@ -165,6 +165,38 @@ class WarehouseSerializer(serializers.ModelSerializer):
             'status',
         ]
 
+    def to_internal_value(self, data):
+        # the Warehouse screen sends warehouseName / warehouseCode / managerName / address: map them, so the
+        # warehouse is really saved (before, every warehouse added on screen was rejected and only lived in the browser)
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
+        for src, dst in (('warehouseName', 'name'), ('warehouse_name', 'name'), ('warehouseCode', 'warehouse_code'),
+                         ('warehouseType', 'warehouse_type'), ('managerName', 'incharge'), ('address', 'location')):
+            if data.get(src) and not data.get(dst):
+                data[dst] = data[src]
+        if self.instance is None:
+            taken = lambda v: bool(v) and (Warehouse.all_objects.filter(id=v).exists() or Warehouse.all_objects.filter(warehouse_code=v).exists())
+            code = data.get('warehouse_code') or data.get('id')
+            if not code or taken(code):
+                n = Warehouse.all_objects.count() + 1
+                while taken(f'WH-{n:03d}'):
+                    n += 1
+                code = f'WH-{n:03d}'
+            if not data.get('id') or taken(data.get('id')):
+                data['id'] = code
+            if not data.get('warehouse_code') or taken(data.get('warehouse_code')):
+                data['warehouse_code'] = code
+            if not data.get('name'):
+                data['name'] = code
+        return super().to_internal_value(data)
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        rep['warehouseName'] = instance.name
+        rep['warehouseCode'] = instance.warehouse_code
+        rep['managerName'] = instance.incharge
+        rep['address'] = instance.location
+        return rep
+
 
 class WarehouseLocationSerializer(serializers.ModelSerializer):
     class Meta:
