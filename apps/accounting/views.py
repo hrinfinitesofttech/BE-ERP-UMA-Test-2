@@ -238,7 +238,7 @@ class SupplierPaymentViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             inv = PurchaseInvoice.objects.filter(invoice_number=payment.purchase_invoice_number).first() or \
                   PurchaseInvoice.objects.filter(id=payment.purchase_invoice_number).first()
             if inv:
-                amt = float(payment.amount or 0.0)
+                amt = float(payment.amount or 0.0) + float(payment.tds_amount or 0.0)   # cash + TDS withheld both settle the bill
                 inv.paid_amount = float(inv.paid_amount or 0.0) + amt
                 inv.outstanding_amount = max(0.0, float(inv.grand_total) - inv.paid_amount)
                 if inv.outstanding_amount <= 0.0:

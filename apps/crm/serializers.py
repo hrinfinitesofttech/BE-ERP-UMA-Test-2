@@ -322,6 +322,26 @@ class CustomerSerializer(UniversalModelSerializerMixin, serializers.ModelSeriali
             'contacts',
         ]
 
+
+    def validate_gstin(self, value):
+        """A mistyped GSTIN is caught here, not when the e-invoice / return is rejected by the portal."""
+        value = (value or '').strip().upper()
+        if value:
+            from apps.accounting.gst_tools import validate_gstin
+            r = validate_gstin(value)
+            if not r['valid']:
+                raise serializers.ValidationError(f'GSTIN is not correct: {r["reason"]}')
+        return value
+
+    def validate_pan(self, value):
+        value = (value or '').strip().upper()
+        if value:
+            from apps.accounting.gst_tools import validate_pan
+            r = validate_pan(value)
+            if not r['valid']:
+                raise serializers.ValidationError(f'PAN is not correct: {r["reason"]}')
+        return value
+
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, 'copy') else dict(data)
         if 'contacts' in data:

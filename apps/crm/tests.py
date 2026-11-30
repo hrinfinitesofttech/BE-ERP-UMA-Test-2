@@ -224,7 +224,7 @@ class Phase2CrmApiTestCase(TestCase):
             'customerType': 'company',
             'industry': 'Heavy Engineering',
             'category': 'platinum',
-            'gstin': '24AAACB9876C1Z1',
+            'gstin': '24AAACB9876C1ZP',
             'pan': 'AAACB9876C',
             'tan': 'AHMC12345D',
             'msmeNumber': 'UDYAM-GJ-01-0012345',

@@ -45,6 +45,12 @@ class Ledger(models.Model):
     opening_type = models.CharField(max_length=2, default='Dr')  # Dr / Cr
     party_type = models.CharField(max_length=16, blank=True, default='')  # customer / supplier / bank
     party_id = models.CharField(max_length=64, blank=True, default='')
+    gstin = models.CharField(max_length=32, blank=True, default='')
+    pan = models.CharField(max_length=16, blank=True, default='')
+    credit_days = models.IntegerField(default=0)
+    credit_limit = models.DecimalField(max_digits=16, decimal_places=2, default=0)
+    cost_centre = models.CharField(max_length=64, blank=True, default='')
+    address = models.CharField(max_length=255, blank=True, default='')
     status = models.CharField(max_length=32, default='Active')
     is_system = models.BooleanField(default=False)
     sort_order = models.IntegerField(default=0)
@@ -167,6 +173,7 @@ class PaymentRequest(models.Model):
     requested_by = models.CharField(max_length=128, blank=True, default='')
     approved_by = models.CharField(max_length=128, blank=True, default='')
     payment_number = models.CharField(max_length=64, blank=True, default='')
+    approvals = models.JSONField(default=list, blank=True)   # [{by, role, at}] - Accounts Manager / Partner approvals
     remarks = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

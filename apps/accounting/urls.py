@@ -4,6 +4,8 @@ from .ledger_views import (
     AccountGroupViewSet, LedgerViewSet, VoucherViewSet, DepreciationAssetViewSet, StockItemViewSet,
     PaymentRequestViewSet, ReportView, SetupView, DayBookView,
 )
+from . import finance_views as FV
+from . import gst_views as GV
 from .views import (
     FinancialYearViewSet, ChartOfAccountViewSet, TaxMasterViewSet,
     CostCenterViewSet, SalesInvoiceViewSet, PurchaseInvoiceViewSet,
@@ -42,7 +44,33 @@ router.register('depreciation-assets', DepreciationAssetViewSet, basename='depre
 router.register('stock-items', StockItemViewSet, basename='stock-item')
 router.register('payment-requests', PaymentRequestViewSet, basename='payment-request')
 
+for _name, _vs in [('tds-sections', FV.TDSSectionViewSet), ('tds-entries', FV.TDSEntryViewSet), ('hsn-codes', FV.HSNMasterViewSet), ('gst-payments', FV.GSTPaymentViewSet),
+                   ('partnership-deeds', FV.PartnershipDeedViewSet), ('partners', FV.PartnerViewSet), ('partner-transactions', FV.PartnerTransactionViewSet),
+                   ('profit-distributions', FV.ProfitDistributionViewSet), ('job-cost-entries', FV.JobCostEntryViewSet), ('finance-loans', FV.FinanceLoanViewSet),
+                   ('bank-instruments', FV.BankInstrumentViewSet), ('budget-lines', FV.BudgetLineViewSet), ('compliance-items', FV.ComplianceItemViewSet)]:
+    router.register(_name, _vs, basename=_name)
+
+FV.install_lock_guard([SalesInvoiceViewSet, PurchaseInvoiceViewSet, CustomerReceiptViewSet, SupplierPaymentViewSet, JournalEntryViewSet, CreditNoteViewSet,
+                       DebitNoteViewSet, ContraVoucherViewSet, ExpenseEntryViewSet, VoucherViewSet, FV.PartnerTransactionViewSet, FV.JobCostEntryViewSet])
+
 urlpatterns = [
+    path('gst-tools/data-check/', GV.DataCheckView.as_view(), name='gst-data-check'),
+    path('gst-tools/validate/', GV.ValidateView.as_view(), name='gst-validate'),
+    path('gst-tools/settings/', GV.SettingsView.as_view(), name='gst-integration-settings'),
+    path('gst-tools/einvoice/', GV.EInvoiceListView.as_view(), name='gst-einvoice-list'),
+    path('gst-tools/einvoice-bulk/', GV.EInvoiceJsonView.as_view(), name='gst-einvoice-bulk'),
+    path('gst-tools/einvoice/<str:invoice>/json/', GV.EInvoiceJsonView.as_view(), name='gst-einvoice-json'),
+    path('gst-tools/einvoice/<str:invoice>/record/', GV.EInvoiceRecordView.as_view(), name='gst-einvoice-record'),
+    path('gst-tools/einvoice/<str:invoice>/generate/', GV.EInvoiceGenerateView.as_view(), name='gst-einvoice-generate'),
+    path('gst-tools/eway/', GV.EwayListView.as_view(), name='gst-eway-list'),
+    path('gst-tools/eway/json/', GV.EwayJsonView.as_view(), name='gst-eway-json'),
+    path('gst-tools/eway/record/', GV.EwayRecordView.as_view(), name='gst-eway-record'),
+    path('gst-tools/return/<str:kind>/', GV.ReturnJsonView.as_view(), name='gst-return-json'),
+    path('policy/', FV.PolicyView.as_view(), name='accounting-policy'),
+    path('closing/', FV.ClosingView.as_view(), name='accounting-closing'),
+    path('advances/', FV.AdvancesView.as_view(), name='accounting-advances'),
+    path('advances/auto-apply/', FV.AdvancesAutoApplyView.as_view(), name='accounting-advances-auto'),
+    path('finance-reports/<str:kind>/', FV.FinanceReportView.as_view(), name='accounting-finance-report'),
     path('reports/<str:kind>/', ReportView.as_view(), name='accounting-report'),
     path('setup/<str:action_name>/', SetupView.as_view(), name='accounting-setup'),
     path('day-book/', DayBookView.as_view(), name='accounting-day-book'),

@@ -111,7 +111,19 @@ def sync_request_from_grn(grn, **kw):
     req.save()
 
 
+def _iso_date(v):
+    from datetime import date
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except Exception:
+        return timezone.now().date()
+
+
 def connect():
+    from . import finance_posting as FP
+    from .finance_models import GSTPayment, JobCostEntry, PartnerTransaction, ProfitDistribution
+    POSTERS.update({PartnerTransaction: FP.post_partner_txn, ProfitDistribution: FP.post_profit_distribution,
+                    JobCostEntry: FP.post_job_cost, GSTPayment: FP.post_gst_payment})
     for model, fn in POSTERS.items():
         uid = f'acc_post_{model.__name__}'
         post_save.connect(_make_post(fn), sender=model, weak=False, dispatch_uid=uid)
@@ -164,3 +176,57 @@ def connect():
         post_save.connect(on_grn, sender=GoodsReceiptNote, weak=False, dispatch_uid='acc_req_grn')
     except Exception:
         log.exception('GRN integration not connected')
+
+    # ---- TDS register is kept in step with the payments / expenses that withhold tax
+    def on_supplier_payment(sender, instance, **kw):
+        if kw.get('raw') or getattr(instance, 'is_active', True) is False:
+            return
+        try:
+            sup_pan = ''
+            from apps.purchase.models import Supplier
+            sup = Supplier.objects.filter(id=instance.supplier_id).first()
+            sup_pan = getattr(sup, 'pan', '') if sup else ''
+            FP.sync_tds_entry('SupplierPayment', instance.pk, instance.payment_date, instance.tds_section, instance.tds_rate, instance.tds_amount,
+                              (instance.amount or 0) + (instance.tds_amount or 0), 'Supplier', instance.supplier_id, instance.supplier_name, sup_pan)
+        except Exception:
+            log.exception('TDS sync failed for payment %s', instance.pk)
+    post_save.connect(on_supplier_payment, sender=SupplierPayment, weak=False, dispatch_uid='acc_tds_payment')
+
+    def on_expense(sender, instance, **kw):
+        if kw.get('raw') or getattr(instance, 'is_active', True) is False:
+            return
+        try:
+            FP.sync_tds_entry('ExpenseEntry', instance.pk, instance.expense_date, instance.tds_section, instance.tds_rate, instance.tds_amount,
+                              instance.grand_total, 'Supplier', '', instance.vendor_name, instance.vendor_pan)
+        except Exception:
+            log.exception('TDS sync failed for expense %s', instance.pk)
+    post_save.connect(on_expense, sender=ExpenseEntry, weak=False, dispatch_uid='acc_tds_expense')
+
+    # ---- material issued to a job becomes Work-in-Progress cost
+    try:
+        from apps.store.models import MaterialIssue
+        from .finance_models import JobCostEntry as _JCE
+
+        def on_material_issue(sender, instance, **kw):
+            if kw.get('raw') or not (instance.job_number or '').strip():
+                return
+            try:
+                amount = Decimal(str(instance.total_issue_value or 0))
+                if amount <= 0:
+                    return
+                e = _JCE.all_objects.filter(source_type='MaterialIssue', source_ref=instance.issue_number).first()
+                vals = dict(entry_date=_iso_date(instance.issue_date), job_number=instance.job_number, kind='material', amount=amount,
+                            description=f'Material issued {instance.issue_number}', source_type='MaterialIssue', source_ref=instance.issue_number,
+                            is_estimate=False, created_by='Store')
+                if e:
+                    for k, v in vals.items():
+                        setattr(e, k, v)
+                    e.is_active = (getattr(instance, 'is_active', True) is not False)
+                    e.save()
+                elif getattr(instance, 'is_active', True) is not False:
+                    _JCE.objects.create(entry_no=FP.next_no(_JCE, 'entry_no', 'JC'), **vals)
+            except Exception:
+                log.exception('Job cost sync failed for material issue %s', instance.pk)
+        post_save.connect(on_material_issue, sender=MaterialIssue, weak=False, dispatch_uid='acc_jobcost_issue')
+    except Exception:
+        log.exception('Material issue -> WIP integration not connected')

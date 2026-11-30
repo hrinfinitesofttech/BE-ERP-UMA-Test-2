@@ -80,6 +80,11 @@ class SalesInvoice(SoftDeleteModel):
     job_number = models.CharField(max_length=64, blank=True)
     delivery_challan_number = models.CharField(max_length=64, blank=True, default='')
     e_way_bill_number = models.CharField(max_length=64, blank=True, default='')
+    # e-invoice (IRN) - filled from the e-invoice portal / GSP after the invoice is registered
+    irn = models.CharField(max_length=64, blank=True, default='')
+    ack_no = models.CharField(max_length=32, blank=True, default='')
+    ack_date = models.DateTimeField(null=True, blank=True)
+    einvoice_status = models.CharField(max_length=16, blank=True, default='')   # '' / Generated / Cancelled
     payment_terms = models.CharField(max_length=128, blank=True)
     terms_and_conditions = models.TextField(blank=True, default='')
     items = models.JSONField(default=list)
@@ -107,6 +112,12 @@ class SalesInvoice(SoftDeleteModel):
 
     def __str__(self):
         return f"{self.invoice_number} - {self.customer_name} (₹{self.grand_total})"
+
+    def save(self, *args, **kwargs):
+        # outstanding always follows the total and what was paid, whichever screen created the document
+        from decimal import Decimal as _D
+        self.outstanding_amount = max(_D('0'), _D(str(self.grand_total or 0)) - _D(str(self.paid_amount or 0)))
+        super().save(*args, **kwargs)
 
 
 class PurchaseInvoice(SoftDeleteModel):
@@ -142,6 +153,12 @@ class PurchaseInvoice(SoftDeleteModel):
     def __str__(self):
         return f"{self.invoice_number} - {self.supplier_name}"
 
+    def save(self, *args, **kwargs):
+        # outstanding always follows the total and what was paid, whichever screen created the document
+        from decimal import Decimal as _D
+        self.outstanding_amount = max(_D('0'), _D(str(self.grand_total or 0)) - _D(str(self.paid_amount or 0)))
+        super().save(*args, **kwargs)
+
 
 class CustomerReceipt(SoftDeleteModel):
     id = models.CharField(max_length=64, primary_key=True)
@@ -168,6 +185,14 @@ class CustomerReceipt(SoftDeleteModel):
     def __str__(self):
         return f"{self.receipt_number} - {self.customer_name} (₹{self.amount})"
 
+    def save(self, *args, **kwargs):
+        # the screens send either amount or amount_paid: keep both the same, so every report reads one figure
+        if not self.amount and self.amount_paid:
+            self.amount = self.amount_paid
+        elif not self.amount_paid and self.amount:
+            self.amount_paid = self.amount
+        super().save(*args, **kwargs)
+
 
 class SupplierPayment(SoftDeleteModel):
     id = models.CharField(max_length=64, primary_key=True)
@@ -178,7 +203,11 @@ class SupplierPayment(SoftDeleteModel):
     purchase_invoice_number = models.CharField(max_length=64, blank=True)
     payment_mode = models.CharField(max_length=64, default='Bank Transfer')
     bank_name = models.CharField(max_length=128, blank=True)
-    amount = models.DecimalField(max_digits=16, decimal_places=2, default=0.0)
+    amount = models.DecimalField(max_digits=16, decimal_places=2, default=0.0)   # cash actually paid (net of TDS)
+    tds_section = models.CharField(max_length=16, blank=True, default='')
+    tds_rate = models.DecimalField(max_digits=6, decimal_places=3, default=0)
+    tds_amount = models.DecimalField(max_digits=16, decimal_places=2, default=0)
+    allocations = models.JSONField(default=list, blank=True)   # advance adjusted against bills
     reference_number = models.CharField(max_length=128, blank=True)
     status = models.CharField(max_length=64, default='Paid')
     remarks = models.TextField(blank=True)
@@ -332,6 +361,10 @@ class ExpenseEntry(SoftDeleteModel):
     sub_total = models.DecimalField(max_digits=16, decimal_places=2, default=0.0)
     tax_amount = models.DecimalField(max_digits=16, decimal_places=2, default=0.0)
     grand_total = models.DecimalField(max_digits=16, decimal_places=2, default=0.0)
+    tds_section = models.CharField(max_length=16, blank=True, default='')
+    tds_rate = models.DecimalField(max_digits=6, decimal_places=3, default=0)
+    tds_amount = models.DecimalField(max_digits=16, decimal_places=2, default=0)
+    vendor_pan = models.CharField(max_length=16, blank=True, default='')
     payment_mode = models.CharField(max_length=64, default='Bank_Transfer')
     bank_cash_account_name = models.CharField(max_length=128, blank=True)
     project_id = models.CharField(max_length=64, blank=True)
@@ -415,3 +448,4 @@ class EWayBill(SoftDeleteModel):
 
 # Ledger engine models (kept in their own module)
 from .ledger_models import *  # noqa: F401,F403,E402
+from .finance_models import *  # noqa: F401,F403,E402

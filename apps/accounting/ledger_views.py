@@ -30,7 +30,7 @@ class LedgerSerializer(serializers.ModelSerializer):
     class Meta:
         model = Ledger
         fields = ['id', 'name', 'group', 'group_name', 'nature', 'opening_balance', 'opening_type', 'party_type',
-                  'party_id', 'status', 'is_system', 'sort_order', 'balance']
+                  'party_id', 'status', 'is_system', 'sort_order', 'balance', 'gstin', 'pan', 'credit_days', 'credit_limit', 'cost_centre', 'address']
 
     def get_nature(self, obj):
         g = obj.group
@@ -105,7 +105,7 @@ class PaymentRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentRequest
         fields = '__all__'
-        read_only_fields = ['request_no', 'paid_amount', 'payment_number', 'approved_by']
+        read_only_fields = ['request_no', 'paid_amount', 'payment_number', 'approved_by', 'approvals']
 
     def get_balance(self, o):
         return float((o.amount or 0) - (o.paid_amount or 0))
@@ -329,13 +329,24 @@ class PaymentRequestViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
+        """Maker-checker: the approvals needed depend on the amount (Accounts Manager / one Partner / both Partners)."""
+        from . import finance_posting as FP
         r = self.get_object()
         if r.status not in ('Pending',):
             return Response({'error': f'Cannot approve a {r.status} request.'}, status=400)
-        r.status = 'Approved'
-        r.approved_by = getattr(request.user, 'username', '') or 'Accounts'
+        req = FP.approval_requirements(r.amount)
+        approvals, err = FP.add_approval(list(r.approvals or []), request.user, req)
+        if err:
+            return Response({'error': err, 'requirement': req}, status=403)
+        r.approvals = approvals
+        r.approved_by = ', '.join(a['by'] for a in approvals)
+        if FP.is_fully_approved(approvals, req):
+            r.status = 'Approved'
         r.save()
-        return Response(PaymentRequestSerializer(r).data)
+        data = PaymentRequestSerializer(r).data
+        data['requirement'] = req
+        data['fullyApproved'] = r.status == 'Approved'
+        return Response(data)
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
@@ -351,8 +362,8 @@ class PaymentRequestViewSet(viewsets.ModelViewSet):
     def pay(self, request, pk=None):
         """Accounts pays the request: creates a SupplierPayment (-> ledger posting) and updates the source invoice."""
         r = self.get_object()
-        if r.status not in ('Approved', 'Pending'):
-            return Response({'error': f'Cannot pay a {r.status} request.'}, status=400)
+        if r.status != 'Approved':
+            return Response({'error': 'This request must be fully approved before it can be paid.'}, status=400)
         try:
             amt = Decimal(str(request.data.get('amount') or (r.amount - r.paid_amount)))
         except Exception:
@@ -365,11 +376,19 @@ class PaymentRequestViewSet(viewsets.ModelViewSet):
             n += 1
             no = f"PAY-SUP-{timezone.now().strftime('%Y%m%d')}-{n:03d}"
         inv_no = r.source_ref if r.source_type == 'Purchase Invoice' else ''
+        try:
+            tds = max(Decimal('0'), Decimal(str(request.data.get('tds_amount') or 0)))
+        except Exception:
+            return Response({'error': 'Invalid TDS amount.'}, status=400)
+        if tds >= amt:
+            return Response({'error': 'TDS cannot be equal to or more than the amount.'}, status=400)
         SupplierPayment.objects.create(
             id=no, payment_number=no, payment_date=_parse(request.data.get('payment_date'), date.today()),
             supplier_id=r.supplier_id or r.supplier_name, supplier_name=r.supplier_name,
             purchase_invoice_number=inv_no, payment_mode=request.data.get('payment_mode') or 'Bank Transfer',
-            bank_name=request.data.get('bank_name') or '', amount=amt,
+            bank_name=request.data.get('bank_name') or '', amount=amt - tds,   # cash paid = amount settled - TDS withheld
+            tds_section=request.data.get('tds_section') or '', tds_rate=request.data.get('tds_rate') or 0,
+            tds_amount=tds,
             reference_number=request.data.get('reference_number') or r.request_no, status='Paid',
             remarks=f'Against {r.request_no}', created_by=getattr(request.user, 'username', 'Accounts'))
         # update bill outstanding (SupplierPaymentViewSet logic does this only via its own perform_create)
@@ -412,7 +431,8 @@ class SetupView(APIView):
 
     def post(self, request, action_name):
         if action_name == 'seed':
-            return Response(posting.seed_master())
+            from .finance_views import seed_finance
+            return Response({**posting.seed_master(), 'finance': seed_finance()})
         if action_name == 'rebuild':
             return Response(posting.rebuild_all())
         return Response({'error': 'Unknown action'}, status=404)

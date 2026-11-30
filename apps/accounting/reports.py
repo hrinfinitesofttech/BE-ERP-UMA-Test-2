@@ -173,7 +173,7 @@ def balance_sheet(fy=None, _pl=None):
     fixed_items = _items(rows, nature='FixedAssets')
     invest_items = _items(rows, nature='Investments')
     ca_groups = OrderedDict()
-    for gname in ('Loans & Advances (Asset)', 'Sundry Debtors', 'Cash-in-hand', 'Bank Accounts', 'Tax Receivables'):
+    for gname in ('Loans & Advances (Asset)', 'Sundry Debtors', 'Cash-in-hand', 'Bank Accounts', 'Tax Receivables', 'Manufacturing WIP & FG'):
         ca_groups[gname] = _items(rows, group=gname)
     ca_total = closing_stock + sum(Decimal(str(i['amount'])) for v in ca_groups.values() for i in v)
     loans_total = sum(Decimal(str(i['amount'])) for i in loan_items)

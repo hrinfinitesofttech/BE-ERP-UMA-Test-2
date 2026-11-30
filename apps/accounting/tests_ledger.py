@@ -16,7 +16,7 @@ IN_FY = date(reports.fy_range()[0].year, 6, 15)
 class LedgerEngineTests(APITestCase):
     def setUp(self):
         U = get_user_model()
-        self.user = U.objects.create_user(username='acct', password='x', email='a@b.c')
+        self.user = U.objects.create_superuser(username='acct', password='x', email='a@b.c')   # approving payments needs a manager / admin
         self.client.force_authenticate(self.user)
         posting.seed_master()
 
@@ -41,7 +41,7 @@ class LedgerEngineTests(APITestCase):
         PurchaseInvoice.objects.create(
             id='PB1', invoice_number='PB1', invoice_date=IN_FY, due_date=IN_FY, supplier_id='S1', supplier_name='Steel Traders',
             taxable_amount=40000, igst_amount=7200, grand_total=47200, outstanding_amount=47200, status='Posted', grn_number='')
-        CustomerReceipt.objects.create(id='R1', receipt_number='R1', receipt_date=IN_FY, customer_id='C1', customer_name='Namkeen Co',
+        CustomerReceipt.objects.create(id='R1', receipt_number='R1', receipt_date=IN_FY, customer_id='C1', customer_name='Namkeen Co', sales_invoice_number='INV1',
                                        amount=50000, payment_mode='Bank Transfer', status='Received')
         ExpenseEntry.objects.create(id='E1', expense_number='E1', expense_date=IN_FY, category='Electric Bill', sub_total=2000,
                                     tax_amount=0, grand_total=2000, payment_mode='Cash', status='Approved')

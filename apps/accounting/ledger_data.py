@@ -17,6 +17,7 @@ GROUPS = [
     ('Cash-in-hand', 'Current Assets', 'CurrentAssets', 64),
     ('Bank Accounts', 'Current Assets', 'CurrentAssets', 65),
     ('Tax Receivables', 'Current Assets', 'CurrentAssets', 66),
+    ('Manufacturing WIP & FG', 'Current Assets', 'CurrentAssets', 67),
     ('Sales Accounts', None, 'Sales', 70),
     ('Purchase Accounts', None, 'Purchase', 80),
     ('Direct Incomes', None, 'DirectIncome', 90),

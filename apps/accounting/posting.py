@@ -12,6 +12,7 @@ from .ledger_models import AccountGroup, Ledger, LedgerEntry, DepreciationAsset,
 
 log = logging.getLogger(__name__)
 ZERO = Decimal('0')
+REBUILDING = False     # during a full rebuild the job status records (not the invoice save) decide about COGS
 SKIP_STATUSES = {'draft', 'cancelled', 'canceled', 'rejected', 'void'}
 
 
@@ -145,6 +146,11 @@ def _skip(status):
 # --------------------------------------------------------------------------- document rules
 def post_sales_invoice(inv):
     if _skip(inv.status):
+        try:
+            from . import finance_posting
+            finance_posting.unpost_cogs_for_invoice(inv)
+        except Exception:
+            log.exception('COGS reversal failed for %s', inv.invoice_number)
         return unpost('SalesInvoice', inv.pk)
     taxable = dec(inv.taxable_amount or inv.subtotal)
     cg, sg, ig = dec(inv.cgst_amount or inv.cgst_total), dec(inv.sgst_amount or inv.sgst_total), dec(inv.igst_amount or inv.igst_total)
@@ -155,6 +161,12 @@ def post_sales_invoice(inv):
     lines += [(l, 0, a) for l, a in tax_ledgers(cg, sg, ig, 'Output')]
     post_lines('SalesInvoice', inv.pk, 'Sales', inv.invoice_number, inv.invoice_date, lines,
                f'Sales to {inv.customer_name} Inv {inv.invoice_number}')
+    try:
+        from . import finance_posting
+        if not REBUILDING:
+            finance_posting.post_cogs_for_invoice(inv)      # goods sold: finished-goods cost moves to Cost of Goods Sold
+    except Exception:
+        log.exception('COGS posting failed for %s', inv.invoice_number)
 
 
 def post_purchase_invoice(inv):
@@ -171,7 +183,14 @@ def post_purchase_invoice(inv):
                f'Purchase from {inv.supplier_name} Bill {inv.vendor_invoice_number or inv.invoice_number}')
 
 
+def is_advance_receipt(r):
+    ref = (r.sales_invoice_number or '').strip().lower()
+    return ref in ('', 'direct advance payment', 'direct payment', 'advance', 'direct_advance')
+
+
 def post_customer_receipt(r):
+    """Against an invoice: Dr Bank, Cr Debtor.  Without an invoice it is an ADVANCE: Dr Bank, Cr Customer Advance
+    (a liability) until it is adjusted against the invoice (Dr Customer Advance, Cr Debtor)."""
     if _skip(r.status):
         return unpost('CustomerReceipt', r.pk)
     amt = dec(r.amount or r.amount_paid)
@@ -180,19 +199,31 @@ def post_customer_receipt(r):
     lines = [(bank, amt, 0)]
     if tds > 0:
         lines.append((get_ledger('TDS Receivable', 'Tax Receivables'), tds, 0))
-    lines.append((party_ledger('customer', r.customer_id, r.customer_name), 0, amt + tds))
+    if is_advance_receipt(r):
+        lines.append((get_ledger('Customer Advance', 'Current Liabilities'), 0, amt + tds))
+    else:
+        lines.append((party_ledger('customer', r.customer_id, r.customer_name), 0, amt + tds))
     post_lines('CustomerReceipt', r.pk, 'Receipt', r.receipt_number, r.receipt_date or r.date, lines,
-               f'Receipt from {r.customer_name} {r.reference_number}')
+               f'{"Advance" if is_advance_receipt(r) else "Receipt"} from {r.customer_name} {r.reference_number}')
+
+
+def is_advance_payment(p):
+    return (p.purchase_invoice_number or '').strip().lower() in ('', 'direct payment', 'advance', 'direct advance payment')
 
 
 def post_supplier_payment(p):
+    """Dr Supplier (cash + TDS), Cr Bank (cash), Cr TDS Payable (TDS withheld).  A payment with no bill is a vendor
+    ADVANCE: Dr Vendor Advance (asset) until adjusted against the bill (Dr Supplier, Cr Vendor Advance)."""
     if _skip(p.status):
         return unpost('SupplierPayment', p.pk)
-    amt = dec(p.amount)
-    lines = [(party_ledger('supplier', p.supplier_id, p.supplier_name), amt, 0),
-             (bank_cash_ledger(p.payment_mode, p.bank_name), 0, amt)]
+    amt, tds = dec(p.amount), dec(p.tds_amount)
+    advance = is_advance_payment(p)
+    debit_led = get_ledger('Vendor Advance', 'Loans & Advances (Asset)') if advance else party_ledger('supplier', p.supplier_id, p.supplier_name)
+    lines = [(debit_led, amt + tds, 0), (bank_cash_ledger(p.payment_mode, p.bank_name), 0, amt)]
+    if tds > 0:
+        lines.append((get_ledger('TDS Payable', 'Duties & Taxes'), 0, tds))
     post_lines('SupplierPayment', p.pk, 'Payment', p.payment_number, p.payment_date, lines,
-               f'Payment to {p.supplier_name} {p.reference_number}')
+               f'{"Advance" if advance else "Payment"} to {p.supplier_name} {p.reference_number}')
 
 
 def post_expense(e):
@@ -208,7 +239,10 @@ def post_expense(e):
     if tax > 0:
         half = (tax / 2).quantize(Decimal('0.01'))
         lines += [(get_ledger('CGST Input', 'Duties & Taxes'), half, 0), (get_ledger('SGST Input', 'Duties & Taxes'), tax - half, 0)]
-    lines.append((bank_cash_ledger(e.payment_mode, e.bank_cash_account_name), 0, total))
+    tds = dec(e.tds_amount)
+    lines.append((bank_cash_ledger(e.payment_mode, e.bank_cash_account_name), 0, total - tds))
+    if tds > 0:
+        lines.append((get_ledger('TDS Payable', 'Duties & Taxes'), 0, tds))
     post_lines('ExpenseEntry', e.pk, 'Payment', e.expense_number, e.expense_date, lines, e.description or f'{e.category} expense')
 
 
@@ -317,6 +351,15 @@ def post_depreciation(fy, voucher_date=None):
 
 # --------------------------------------------------------------------------- bulk repost
 def rebuild_all():
+    global REBUILDING
+    REBUILDING = True
+    try:
+        return _rebuild_all()
+    finally:
+        REBUILDING = False
+
+
+def _rebuild_all():
     from . import models as M
     from .ledger_models import Voucher
     LedgerEntry.objects.all().delete()
@@ -333,4 +376,9 @@ def rebuild_all():
             except Exception as ex:  # keep going, report
                 errors.append(f'{model.__name__} {obj.pk}: {ex}')
         counts[model.__name__] = n
+    try:
+        from . import finance_posting
+        counts['Finance'] = finance_posting.rebuild_finance()
+    except Exception as ex:
+        errors.append(f'finance: {ex}')
     return {'posted': counts, 'errors': errors[:20]}
