@@ -166,6 +166,17 @@ class LeaveBalanceSerializer(serializers.ModelSerializer):
     class Meta:
         model = LeaveBalance
         fields = '__all__'
+        validators = []  # camelCase duplicates of the unique_together fields break DRF's auto validator (500)
+
+    def validate(self, attrs):
+        qs = LeaveBalance.objects.filter(employee_id=attrs.get('employee_id', getattr(self.instance, 'employee_id', None)),
+                                         leave_type_id=attrs.get('leave_type_id', getattr(self.instance, 'leave_type_id', None)),
+                                         financial_year=attrs.get('financial_year', getattr(self.instance, 'financial_year', '2026-2027')))
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('A leave balance for this employee, leave type and year already exists.')
+        return attrs
 
     def to_internal_value(self, data):
         ret = super().to_internal_value(data)
