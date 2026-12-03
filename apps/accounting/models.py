@@ -85,6 +85,8 @@ class SalesInvoice(SoftDeleteModel):
     ack_no = models.CharField(max_length=32, blank=True, default='')
     ack_date = models.DateTimeField(null=True, blank=True)
     einvoice_status = models.CharField(max_length=16, blank=True, default='')   # '' / Generated / Cancelled
+    signed_qr_code = models.TextField(blank=True, default='')      # signed QR text returned with the IRN (printed on the invoice)
+    qr_code_image = models.TextField(blank=True, default='')       # base64 PNG of that QR, when the provider sends one
     payment_terms = models.CharField(max_length=128, blank=True)
     terms_and_conditions = models.TextField(blank=True, default='')
     items = models.JSONField(default=list)

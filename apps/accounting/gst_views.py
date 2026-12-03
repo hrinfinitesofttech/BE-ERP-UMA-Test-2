@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 from . import gst_tools as T, posting
 from .finance_models import IntegrationSetting
 from .finance_views import FinanceReportView, month_end, parse_date, user_name
-from .integration_providers import ProviderNotConnected, get_provider
+from .integration_providers import ProviderError, ProviderNotConnected, get_provider
 from .models import EWayBill, SalesInvoice
 
 SKIP = posting.SKIP_STATUSES
@@ -53,7 +53,8 @@ class SettingsView(APIView):
     def data(self):
         s = IntegrationSetting.load()
         return {'einvoiceMode': s.einvoice_mode, 'ewayMode': s.eway_mode, 'provider': s.provider, 'baseUrl': s.base_url, 'clientId': s.client_id,
-                'hasSecret': bool(s.client_secret), 'gstUsername': s.gst_username, 'hasGstPassword': bool(s.gst_password), 'sandbox': s.sandbox,
+                'hasSecret': bool(s.client_secret), 'gstUsername': s.gst_username, 'hasGstPassword': bool(s.gst_password), 'sandbox': s.sandbox, 'apiGstin': s.api_gstin,
+                'sessionValidTill': s.token_expiry.isoformat() if s.auth_token and s.token_expiry and s.token_expiry > timezone.now() else None,
                 'ewayThreshold': float(s.eway_threshold), 'einvoiceTurnoverCr': float(s.einvoice_turnover_cr),
                 'einvoiceRequired': float(s.einvoice_turnover_cr) > 5, 'connected': s.provider != 'none' and (s.einvoice_mode == 'api' or s.eway_mode == 'api'),
                 'company': T.company()}
@@ -66,6 +67,9 @@ class SettingsView(APIView):
         if not (is_department_manager(request.user) or request.user.is_superuser):
             return Response({'error': 'Only a manager or admin can change the integration settings.'}, status=403)
         s, d = IntegrationSetting.load(), request.data
+        before = (s.provider, s.base_url, s.client_id, s.client_secret, s.gst_username, s.gst_password, s.sandbox, s.api_gstin)
+        if 'api_gstin' in d:
+            s.api_gstin = str(d['api_gstin'] or '').strip().upper()
         for k in ('einvoice_mode', 'eway_mode', 'provider', 'base_url', 'client_id', 'gst_username'):
             if k in d:
                 setattr(s, k, str(d[k] or ''))
@@ -80,6 +84,8 @@ class SettingsView(APIView):
             s.einvoice_turnover_cr = d['einvoice_turnover_cr']
         if s.einvoice_mode not in ('manual', 'api') or s.eway_mode not in ('manual', 'api'):
             return Response({'error': 'Mode must be manual or api.'}, status=400)
+        if before != (s.provider, s.base_url, s.client_id, s.client_secret, s.gst_username, s.gst_password, s.sandbox, s.api_gstin):
+            s.auth_token, s.token_expiry = '', None          # another account: log in again on the next call
         s.save()
         return Response(self.data())
 
@@ -96,7 +102,7 @@ class EInvoiceListView(APIView):
             needs = bool(b['gstin'])
             probs = T.readiness(i) if needs and not i.irn else []
             rows.append({'invoiceNo': i.invoice_number, 'date': i.invoice_date.isoformat(), 'customer': i.customer_name, 'gstin': b['gstin'], 'value': float(i.grand_total),
-                         'required': needs, 'irn': i.irn, 'ackNo': i.ack_no, 'ackDate': i.ack_date.isoformat() if i.ack_date else None, 'status': i.einvoice_status or ('Not required (no GSTIN)' if not needs else 'Pending'),
+                         'required': needs, 'irn': i.irn, 'ackNo': i.ack_no, 'ackDate': i.ack_date.isoformat() if i.ack_date else None, 'status': i.einvoice_status or ('Not required (no GSTIN)' if not needs else 'Pending'), 'ewayBillNo': i.e_way_bill_number, 'hasQr': bool(i.signed_qr_code),
                          'problems': probs, 'ready': needs and not probs and not i.irn})
         return Response({'period': period, 'rows': rows, 'pending': sum(1 for r in rows if r['required'] and not r['irn']), 'ready': sum(1 for r in rows if r['ready']),
                          'withProblems': sum(1 for r in rows if r['required'] and r['problems']), 'settings': SettingsView().data()})
@@ -152,8 +158,30 @@ class EInvoiceRecordView(APIView):
         return Response({'irn': inv.irn, 'ackNo': inv.ack_no, 'status': inv.einvoice_status})
 
 
+def _manager(request):
+    from apps.core.rbac_permissions import is_department_manager
+    return request.user.is_superuser or is_department_manager(request.user)
+
+
+def _fail(e):
+    """Provider / portal refusal -> one readable message for the screen."""
+    if isinstance(e, ProviderNotConnected):
+        return Response({'error': str(e)}, status=501)
+    return Response({'error': f'Portal: {e}', 'code': getattr(e, 'code', '')}, status=502)
+
+
+def _save_eway(inv, no, valid_upto, t, generated_at=None):
+    b = T.buyer_of(inv)
+    EWayBill.all_objects.update_or_create(eway_bill_no=no, defaults=dict(
+        id=no, invoice_number=inv.invoice_number, invoice_date=inv.invoice_date, customer_id=inv.customer_id, customer_name=inv.customer_name,
+        customer_gstin=b['gstin'], delivery_address=b['shipping'] or b['address'], delivery_pincode=b['pincode'], transporter_name=t.get('transporterName', ''),
+        transporter_id=t.get('transporterId', ''), vehicle_number=t.get('vehicleNo', ''), distance_km=int(t.get('distanceKm') or 0), consignment_value=inv.grand_total,
+        valid_from=generated_at or timezone.now(), valid_upto=valid_upto, status='Active', is_active=True, deleted_at=None))
+    inv.e_way_bill_number = no
+
+
 class EInvoiceGenerateView(APIView):
-    """Automatic route (paid provider). Manual mode explains what to do instead - nothing is called, nothing is charged."""
+    """API mode: send the invoice to the provider and save the IRN, Ack No and QR on it. Manual mode explains what to do instead."""
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, invoice):
@@ -166,15 +194,88 @@ class EInvoiceGenerateView(APIView):
         if s.einvoice_mode != 'api':
             return Response({'error': 'Manual mode: download the e-invoice JSON, upload it on the e-invoice portal and record the IRN here. (Switch to API mode in API Settings after buying a provider.)'}, status=400)
         probs = T.readiness(inv)
-        if probs:
+        if probs and not (s.sandbox and request.data.get('force')):
             return Response({'error': 'The invoice is not ready.', 'problems': probs}, status=400)
         try:
-            res = get_provider(s).generate_irn(T.einvoice_payload(inv))
-        except ProviderNotConnected as e:
-            return Response({'error': str(e)}, status=501)
-        inv.irn, inv.ack_no, inv.einvoice_status = res.get('irn', ''), str(res.get('ackNo', '')), 'Generated'
+            provider = get_provider(s)
+            payload = T.einvoice_payload(inv)
+            if s.sandbox and getattr(provider, 'gstin', ''):
+                payload['SellerDtls']['Gstin'] = provider.gstin       # the test account only accepts its own GSTIN
+            res = provider.generate_irn(payload)
+        except (ProviderNotConnected, ProviderError) as e:
+            return _fail(e)
+        if not res.get('irn'):
+            return Response({'error': 'The provider did not return an IRN.'}, status=502)
+        inv.irn, inv.ack_no, inv.ack_date, inv.einvoice_status = res['irn'], res['ackNo'], res['ackDate'], 'Generated'
+        inv.signed_qr_code, inv.qr_code_image = res.get('signedQrCode', ''), res.get('qrCodeImage', '')
+        if res.get('ewbNo'):
+            _save_eway(inv, res['ewbNo'], res.get('ewbValidTill'), {}, res.get('ewbDate'))
         inv.save()
-        return Response(res)
+        return Response({'irn': inv.irn, 'ackNo': inv.ack_no, 'ackDate': inv.ack_date.isoformat() if inv.ack_date else None, 'ewayBillNo': inv.e_way_bill_number,
+                         'duplicate': res.get('duplicate', False), 'sandbox': s.sandbox})
+
+
+class EInvoiceCancelView(APIView):
+    """Cancel an IRN (allowed by the portal within 24 hours). Reason: 1 duplicate, 2 data entry mistake, 3 order cancelled, 4 other."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, invoice):
+        if not _manager(request):
+            return Response({'error': 'Only a manager or admin can cancel an e-invoice.'}, status=403)
+        s = IntegrationSetting.load()
+        inv = SalesInvoice.objects.filter(invoice_number=invoice).first()
+        if not inv or not inv.irn:
+            return Response({'error': 'This invoice has no IRN.'}, status=404)
+        if inv.einvoice_status == 'Cancelled':
+            return Response({'error': 'The IRN is already cancelled.'}, status=400)
+        reason = str(request.data.get('reason') or '2')
+        remark = str(request.data.get('remark') or '').strip() or 'Cancelled'
+        if reason not in ('1', '2', '3', '4'):
+            return Response({'error': 'Reason must be 1, 2, 3 or 4.'}, status=400)
+        if inv.e_way_bill_number and EWayBill.objects.filter(eway_bill_no=inv.e_way_bill_number, status='Active').exists():
+            return Response({'error': f'E-way bill {inv.e_way_bill_number} is active on this invoice. Cancel it on ewaybillgst.gov.in first, then mark it cancelled here.'}, status=400)
+        if s.einvoice_mode == 'api':
+            try:
+                get_provider(s).cancel_irn(inv.irn, reason, remark)
+            except (ProviderNotConnected, ProviderError) as e:
+                return _fail(e)
+        inv.einvoice_status = 'Cancelled'
+        inv.save()
+        return Response({'status': 'Cancelled', 'irn': inv.irn})
+
+
+class EInvoiceDetailView(APIView):
+    """IRN, Ack and QR for printing; ?refresh=1 asks the portal again (API mode)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, invoice):
+        inv = SalesInvoice.objects.filter(invoice_number=invoice).first()
+        if not inv or not inv.irn:
+            return Response({'error': 'This invoice has no IRN.'}, status=404)
+        s = IntegrationSetting.load()
+        if request.query_params.get('refresh') and s.einvoice_mode == 'api':
+            try:
+                res = get_provider(s).get_irn(inv.irn)
+            except (ProviderNotConnected, ProviderError) as e:
+                return _fail(e)
+            inv.signed_qr_code = res.get('signedQrCode') or inv.signed_qr_code
+            inv.qr_code_image = res.get('qrCodeImage') or inv.qr_code_image
+            inv.save()
+        return Response({'invoiceNo': inv.invoice_number, 'irn': inv.irn, 'ackNo': inv.ack_no, 'ackDate': inv.ack_date.isoformat() if inv.ack_date else None,
+                         'status': inv.einvoice_status, 'signedQrCode': inv.signed_qr_code, 'qrCodeImage': inv.qr_code_image, 'ewayBillNo': inv.e_way_bill_number})
+
+
+class ConnectionTestView(APIView):
+    """Log in to the provider with the saved keys. Nothing is generated and nothing is charged."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        if not _manager(request):
+            return Response({'error': 'Only a manager or admin can test the connection.'}, status=403)
+        try:
+            return Response(get_provider(IntegrationSetting.load()).test())
+        except (ProviderNotConnected, ProviderError) as e:
+            return _fail(e)
 
 
 # ----------------------------------------------------------------------------------------------- e-way bill
@@ -190,10 +291,11 @@ class EwayListView(APIView):
             value = float(i.grand_total)
             required = value > float(s.eway_threshold)
             e = have.get(i.invoice_number) or ({'eway_bill_no': i.e_way_bill_number} if i.e_way_bill_number else None)
-            rows.append({'invoiceNo': i.invoice_number, 'date': i.invoice_date.isoformat(), 'customer': i.customer_name, 'value': value, 'required': required,
+            rows.append({'invoiceNo': i.invoice_number, 'date': i.invoice_date.isoformat(), 'customer': i.customer_name, 'value': value, 'required': required, 'irn': i.irn if i.einvoice_status != 'Cancelled' else '',
                          'ewayBillNo': (e.eway_bill_no if hasattr(e, 'eway_bill_no') else e['eway_bill_no']) if e else '', 'validUpto': e.valid_upto.isoformat() if e is not None and getattr(e, 'valid_upto', None) else None,
                          'status': 'Generated' if e else ('Pending' if required else 'Not required (value below limit)')})
         return Response({'period': period, 'threshold': float(s.eway_threshold), 'rows': rows, 'pending': sum(1 for r in rows if r['required'] and not r['ewayBillNo']),
+                         'mode': s.eway_mode, 'provider': s.provider,
                          'note': 'The ₹50,000 limit applies to the consignment; several invoices on one vehicle can add up. Some states have a higher limit for movement inside the state - confirm with your CA.'})
 
 
@@ -221,6 +323,65 @@ class EwayJsonView(APIView):
         if problems and not bills:
             return Response({'error': 'Nothing is ready.', 'problems': problems}, status=400)
         return raw({'version': '1.0.0621', 'billLists': bills, 'skipped': problems})
+
+
+def _transport(d):
+    t = d.get('transport') or d
+    return {'mode': str(t.get('mode') or '1'), 'distanceKm': t.get('distance_km') or t.get('distanceKm') or '', 'transporterId': (t.get('transporter_id') or t.get('transporterId') or '').strip().upper(),
+            'transporterName': t.get('transporter_name') or t.get('transporterName') or '', 'docNo': t.get('doc_no') or t.get('docNo') or '',
+            'docDate': t.get('doc_date') or t.get('docDate') or '', 'vehicleNo': re.sub(r'\s', '', str(t.get('vehicle_no') or t.get('vehicleNo') or '')).upper()}
+
+
+class EwayGenerateView(APIView):
+    """API mode: e-way bill for an invoice that has an IRN (POST {invoice_number, transport: {...}})."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        s = IntegrationSetting.load()
+        if s.eway_mode != 'api':
+            return Response({'error': 'Manual mode: download the e-way bill file and upload it on ewaybillgst.gov.in, then record the number. (Switch E-way bill to API in API Settings.)'}, status=400)
+        inv = SalesInvoice.objects.filter(invoice_number=request.data.get('invoice_number') or request.data.get('invoiceNumber') or '').first()
+        if not inv:
+            return Response({'error': 'Invoice not found.'}, status=404)
+        if inv.e_way_bill_number:
+            return Response({'error': f'E-way bill {inv.e_way_bill_number} is already on this invoice.'}, status=400)
+        if not inv.irn or inv.einvoice_status == 'Cancelled':
+            return Response({'error': 'Generate the e-invoice (IRN) first: through this API the e-way bill is made from the IRN. Invoices without an IRN (customer without GSTIN) '
+                                      'still use the e-way bill file.'}, status=400)
+        t = _transport(request.data)
+        probs = []
+        if not (t['vehicleNo'] or t['transporterId']):
+            probs.append('Vehicle number or Transporter ID is needed (one of the two).')
+        if t['transporterId'] and not T.validate_gstin(t['transporterId'])['valid'] and not re.fullmatch(r'\d{2}[A-Z0-9]{13}', t['transporterId']):
+            probs.append('Transporter ID must be the 15 character GSTIN / TRANSIN of the transporter.')
+        if t['vehicleNo'] and not re.fullmatch(r'[A-Z]{2}[0-9A-Z]{2,4}[A-Z]{0,3}[0-9]{1,4}', t['vehicleNo']) and not t['vehicleNo'].startswith('TMP'):
+            probs.append(f'Vehicle number {t["vehicleNo"]} does not look right (e.g. GJ06AX4471).')
+        try:
+            distance = int(float(t['distanceKm'] or 0))
+        except ValueError:
+            distance = -1
+        if distance < 0 or distance > 4000:
+            probs.append('Distance must be between 0 and 4000 km (0 = let the portal work it out from the pincodes).')
+        if probs:
+            return Response({'error': 'The transport details are not complete.', 'problems': probs}, status=400)
+        body = {'Irn': inv.irn, 'Distance': distance}
+        if t['transporterId']:
+            body['TransId'] = t['transporterId']
+        if t['transporterName']:
+            body['TransName'] = T.clean_text(t['transporterName'])
+        if t['vehicleNo']:
+            body.update({'TransMode': t['mode'], 'VehNo': t['vehicleNo'], 'VehType': 'R'})
+        if t['docNo']:
+            body.update({'TransDocNo': t['docNo'][:15], 'TransDocDt': t['docDate'] or T._dmy(timezone.localdate())})
+        try:
+            res = get_provider(s).generate_eway_by_irn(body)
+        except (ProviderNotConnected, ProviderError) as e:
+            return _fail(e)
+        if not res.get('ewbNo'):
+            return Response({'error': 'The provider did not return an e-way bill number.'}, status=502)
+        _save_eway(inv, res['ewbNo'], res.get('ewbValidTill'), {**t, 'distanceKm': distance}, res.get('ewbDate'))
+        inv.save()
+        return Response({'ewayBillNo': res['ewbNo'], 'validUpto': res['ewbValidTill'].isoformat() if res.get('ewbValidTill') else None, 'invoice': inv.invoice_number}, status=201)
 
 
 class EwayRecordView(APIView):

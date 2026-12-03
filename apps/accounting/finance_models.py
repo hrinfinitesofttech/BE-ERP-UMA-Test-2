@@ -333,6 +333,9 @@ class IntegrationSetting(models.Model):
     gst_username = models.CharField(max_length=64, blank=True, default='')
     gst_password = models.CharField(max_length=128, blank=True, default='')
     sandbox = models.BooleanField(default=True)
+    api_gstin = models.CharField(max_length=15, blank=True, default='')        # GSTIN the API user belongs to (sandbox: the test GSTIN)
+    auth_token = models.CharField(max_length=255, blank=True, default='')      # provider session, reused until it expires
+    token_expiry = models.DateTimeField(null=True, blank=True)
     eway_threshold = models.DecimalField(max_digits=14, decimal_places=2, default=50000)
     einvoice_turnover_cr = models.DecimalField(max_digits=8, decimal_places=2, default=10)   # aggregate turnover in crore (for the applicability note)
     updated_at = models.DateTimeField(auto_now=True)
