@@ -338,3 +338,24 @@ class LoanAndReportTests(AccountsFlowBase):
         d = self.c.get('/api/accounting/finance-reports/dashboard/').json()
         self.assertEqual(d['receivable'], 1180000.0)
         self.assertIn('gstPayable', d)
+
+
+class PurchaseBillTaxablePostingTests(APITestCase):
+    """The bill screen sends subTotal: the purchase used to land in Suspense instead of the Purchase ledger."""
+
+    def test_subtotal_posts_to_purchase_not_suspense(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        from apps.accounting.ledger_models import LedgerEntry
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_superuser(username='pb_qa', password='x', email='p@x.y'))
+        r = c.post('/api/purchase-invoices/', {
+            'invoiceNumber': 'PBILL-T-1', 'vendorInvoiceNumber': 'V-1', 'invoiceDate': '2026-12-03', 'dueDate': '2027-01-02',
+            'supplierId': 'S-1', 'supplierName': 'Mumbai Metals', 'supplierGstin': '27AAACM5678K1ZZ',
+            'items': [{'description': 'SS sheet', 'hsnSac': '7219', 'quantity': 1, 'unitPrice': 50000}],
+            'subTotal': 50000, 'cgstAmount': 0, 'sgstAmount': 0, 'igstAmount': 9000, 'grandTotal': 59000, 'status': 'Posted'}, format='json')
+        self.assertIn(r.status_code, (200, 201), r.content)
+        rows = {e.ledger.name: (e.debit, e.credit) for e in LedgerEntry.objects.filter(source_type='PurchaseInvoice')}
+        self.assertNotIn('Suspance A/c', rows)
+        self.assertEqual(rows['Purchase - GST (OGS)'][0], 50000)
+        self.assertEqual(rows['IGST Input'][0], 9000)

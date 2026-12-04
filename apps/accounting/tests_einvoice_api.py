@@ -10,7 +10,7 @@ from apps.accounting.integration_providers import TaxProProvider
 from apps.accounting.models import EWayBill, SalesInvoice
 from rest_framework.test import APITestCase
 
-from apps.accounting.tests_gst_tools import FilesTests
+from apps.accounting import tests_gst_tools as G
 
 IRN = 'a' * 64
 
@@ -52,10 +52,10 @@ class FakeTaxPro:
 
 
 class TaxProTests(APITestCase):
-    invoice = FilesTests.invoice
+    invoice = G.FilesTests.invoice
 
     def setUp(self):
-        FilesTests.setUp(self)
+        G.FilesTests.setUp(self)
         self.c.post('/api/accounting/gst-tools/settings/', {'einvoice_mode': 'api', 'eway_mode': 'api', 'provider': 'taxpro', 'client_id': '1600000018', 'client_secret': 'asp-secret',
                                                            'gst_username': 'TaxProEnvPON', 'gst_password': 'abc34*', 'sandbox': True}, format='json')
         self.invoice()
@@ -99,6 +99,11 @@ class TaxProTests(APITestCase):
         self.assertEqual(timezone.localtime(inv.ack_date).isoformat()[:16], '2026-12-10T11:30')      # portal time is IST
         sent = fake.calls[1][3]
         self.assertEqual(sent['SellerDtls']['Gstin'], TaxProProvider.SANDBOX_GSTIN)
+        self.assertEqual((sent['SellerDtls']['Stcd'], sent['SellerDtls']['Pin']), ('34', 605001))       # matches the sandbox GSTIN
+        # the Gujarat buyer is now in another state than the sandbox seller: CGST + SGST are sent as IGST
+        self.assertEqual((sent['ValDtls']['CgstVal'], sent['ValDtls']['SgstVal'], sent['ValDtls']['IgstVal']), (0, 0, 180000.0))
+        self.assertEqual(sent['ItemList'][0]['IgstAmt'], 180000.0)
+        self.assertEqual(SalesInvoice.objects.get(invoice_number='INV-1').cgst_amount, 90000)           # the invoice itself is unchanged
         self.assertEqual(sent['DocDtls']['No'], 'INV-1')
         self.assertIn('AuthToken=TOKEN1', fake.calls[1][1])
         # the session is reused: the second call does not log in again

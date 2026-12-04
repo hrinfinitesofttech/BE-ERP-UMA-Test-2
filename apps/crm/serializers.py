@@ -276,6 +276,18 @@ class CustomerSerializer(UniversalModelSerializerMixin, serializers.ModelSeriali
     contacts = ContactSerializer(many=True, read_only=True)
     mobile = serializers.CharField(required=False, allow_blank=True, default='')
     contact_person = serializers.CharField(required=False, allow_blank=True, default='')
+    # the form may leave these empty: then the master default is used instead of refusing the whole customer
+    payment_terms = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    currency = serializers.CharField(required=False, allow_blank=True, max_length=30)
+    category = serializers.CharField(required=False, allow_blank=True, max_length=30)
+    country = serializers.CharField(required=False, allow_blank=True, max_length=100)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        for k in ('payment_terms', 'currency', 'category', 'country'):
+            if k in attrs and not str(attrs[k] or '').strip():
+                attrs.pop(k)          # new customer: model default; existing customer: keeps its value
+        return attrs
 
     class Meta:
         model = Customer

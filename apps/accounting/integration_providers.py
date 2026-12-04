@@ -74,6 +74,25 @@ class TaxProProvider(Provider):
     LIVE = ['https://einvapi.charteredinfo.com', 'https://einvapimum1.charteredinfo.com', 'https://einvapidel2.charteredinfo.com']   # primary, backup 1, backup 2
     TIMEOUT = 45
     SANDBOX_GSTIN = '34AACCC1596Q002'      # TaxPro's public sandbox GSTIN
+    SANDBOX_SELLER = {'Loc': 'Puducherry', 'Pin': 605001, 'Stcd': '34'}   # address that matches the sandbox GSTIN
+
+    def sandbox_payload(self, payload):
+        """The test account accepts only its own seller. Put that seller in, and because the sale then crosses a state border,
+        show CGST + SGST as IGST. Used in sandbox mode only; a live invoice is sent exactly as the ERP made it."""
+        p = json.loads(json.dumps(payload))
+        seller = p['SellerDtls']
+        seller['Gstin'] = self.gstin
+        seller['Stcd'] = self.gstin[:2]
+        if self.gstin == self.SANDBOX_GSTIN:
+            seller.update(self.SANDBOX_SELLER)
+        if p['BuyerDtls'].get('Stcd') != seller['Stcd']:
+            for it in p['ItemList']:
+                it['IgstAmt'] = round(it.get('IgstAmt', 0) + it.get('CgstAmt', 0) + it.get('SgstAmt', 0), 2)
+                it['CgstAmt'] = it['SgstAmt'] = 0
+            v = p['ValDtls']
+            v['IgstVal'] = round(v.get('IgstVal', 0) + v.get('CgstVal', 0) + v.get('SgstVal', 0), 2)
+            v['CgstVal'] = v['SgstVal'] = 0
+        return p
 
     def __init__(self, setting):
         super().__init__(setting)

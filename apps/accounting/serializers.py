@@ -174,6 +174,16 @@ class PurchaseInvoiceSerializer(UniversalModelSerializerMixin, serializers.Model
         model = PurchaseInvoice
         fields = '__all__'
 
+    def to_internal_value(self, data):
+        # the bill screen sends the taxable value as subTotal: without it the purchase posted to Suspense, not Purchase
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
+        if not data.get('taxable_amount') and not data.get('taxableAmount'):
+            for k in ('subTotal', 'sub_total', 'subtotal'):
+                if data.get(k) not in (None, ''):
+                    data['taxable_amount'] = data[k]
+                    break
+        return super().to_internal_value(data)
+
 
 class CustomerReceiptSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer):
     class Meta:

@@ -383,3 +383,22 @@ class Phase2CrmApiTestCase(TestCase):
         self.assertEqual(get_data['nextFollowUpDate'], '2026-10-28')
 
 
+
+
+class CustomerBlankDefaultsTests(TestCase):
+    """The customer form may leave payment terms / currency empty: the customer must still be saved."""
+
+    def test_blank_payment_terms_use_the_default(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_superuser(username='crm_qa', password='x', email='q@x.y'))
+        r = c.post('/api/customers/', {'companyName': 'Blank Terms Pvt Ltd', 'paymentTerms': '', 'currency': '', 'gstin': '27AAPFU0939F1ZV'}, format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        from apps.crm.models import Customer
+        cu = Customer.objects.get(company_name='Blank Terms Pvt Ltd')
+        self.assertEqual(cu.payment_terms, '30% advance, balance against PI')
+        r2 = c.patch(f'/api/customers/{cu.pk}/', {'paymentTerms': ''}, format='json')
+        self.assertIn(r2.status_code, (200, 202), r2.content)
+        cu.refresh_from_db()
+        self.assertEqual(cu.payment_terms, '30% advance, balance against PI')

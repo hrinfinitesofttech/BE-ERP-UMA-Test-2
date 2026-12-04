@@ -145,3 +145,22 @@ class ProductionMaintenanceHRTests(TestCase):
         res_list = self.client.get('/api/dispatch-orders/')
         self.assertEqual(res_list.status_code, status.HTTP_200_OK)
 
+
+
+class MaterialRequestNumberTests(TestCase):
+    """The production copy of an issue slip is never refused because its number was already used."""
+    def setUp(self):
+        self.client = APIClient()
+        from django.contrib.auth import get_user_model
+        self.client.force_authenticate(user=get_user_model().objects.create_superuser(username="pmr_user", password="Test@12345"))
+
+    def test_taken_or_missing_numbers_get_the_next_free_one(self):
+        from .models import ProductionMaterialRequest
+        ok = lambda body: self.assertEqual(self.client.post('/api/production-material-requests/', body, format='json').status_code, 201)
+        ok({'issueNumber': 'ISS-X-1', 'jobId': 'JOB-1', 'items': []})
+        ok({'issueNumber': 'ISS-X-1', 'jobId': 'JOB-1', 'items': []})       # same number again
+        ok({'jobId': 'JOB-1', 'items': []})                                 # no number at all
+        ok({'jobId': 'JOB-1', 'items': []})
+        nums = list(ProductionMaterialRequest.objects.values_list('request_number', flat=True))
+        self.assertEqual(len(nums), 4)
+        self.assertEqual(len(set(nums)), 4)

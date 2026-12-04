@@ -67,9 +67,12 @@ class ItemMasterSerializer(serializers.ModelSerializer):
             if not qs.ordered:
                 qs = qs.order_by('pk')
             by_code, by_name = {}, {}
-            for code, name, qty in qs.values_list('item_code', 'item_name', 'available_quantity'):
-                by_code.setdefault(code, qty)               # first row wins, same as .first()
-                by_name.setdefault((name or '').lower(), qty)
+            # an item's stock is the SUM of its rows (one per warehouse), not just the first row
+            for code, name, qty in qs.values_list('item_code', 'item_name', 'quantity'):
+                k = (code or '').lower()
+                by_code[k] = by_code.get(k, 0.0) + float(qty or 0)
+                n = (name or '').lower()
+                by_name[n] = by_name.get(n, 0.0) + float(qty or 0)
             cached = (by_code, by_name)
             root._stock_lookup_cache = cached
         return cached
@@ -78,16 +81,17 @@ class ItemMasterSerializer(serializers.ModelSerializer):
         lookup = self._stock_lookup()
         if lookup is not None:
             by_code, by_name = lookup
-            if obj.item_code in by_code:
-                return float(by_code[obj.item_code])
+            if (obj.item_code or '').lower() in by_code:
+                return float(by_code[(obj.item_code or '').lower()])
             qty = by_name.get((obj.item_name or '').lower())
             return float(qty) if qty is not None else 0.0
-        sb = StockBalance.objects.filter(item_code=obj.item_code).first()
-        if sb:
-            return float(sb.available_quantity)
-        sb2 = StockBalance.objects.filter(item_name__iexact=obj.item_name).first()
-        if sb2:
-            return float(sb2.available_quantity)
+        from django.db.models import Sum
+        rows = StockBalance.objects.filter(item_code__iexact=obj.item_code)
+        if rows.exists():
+            return float(rows.aggregate(s=Sum('quantity'))['s'] or 0)
+        rows = StockBalance.objects.filter(item_name__iexact=obj.item_name)
+        if rows.exists():
+            return float(rows.aggregate(s=Sum('quantity'))['s'] or 0)
         return 0.0
 
     def get_current_stock(self, obj):
@@ -149,6 +153,10 @@ class ItemMasterSerializer(serializers.ModelSerializer):
                 data[snake] = data.pop(camel)
         if not data.get('id') and data.get('item_code'):
             data['id'] = data['item_code']
+        # a blank pick-list value means "not chosen": keep the model default instead of refusing the whole item
+        for k in ('item_type', 'uom', 'status'):
+            if k in data and not str(data.get(k) or '').strip():
+                data.pop(k)
         return super().to_internal_value(data)
 
 
@@ -675,6 +683,14 @@ class ScrapEntrySerializer(serializers.ModelSerializer):
             'disposal_method',
             'estimated_value',
             'status',
+            'item_name',
+            'job_id',
+            'reason',
+            'warehouse_id',
+            'warehouse_name',
+            'scrap_location',
+            'remarks',
+            'created_by',
         ]
 
 

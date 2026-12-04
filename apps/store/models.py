@@ -279,6 +279,15 @@ class ScrapEntry(SoftDeleteModel):
     disposal_method = models.CharField(max_length=100, default='Recycling')
     estimated_value = models.FloatField(default=0)
     status = models.CharField(max_length=30, default='Identified')
+    # what the Scrap & Rejection register shows (they were only kept in the browser before)
+    item_name = models.CharField(max_length=255, blank=True, default='')
+    job_id = models.CharField(max_length=64, blank=True, default='')
+    reason = models.TextField(blank=True, default='')
+    warehouse_id = models.CharField(max_length=64, blank=True, default='')
+    warehouse_name = models.CharField(max_length=200, blank=True, default='')
+    scrap_location = models.CharField(max_length=100, blank=True, default='')
+    remarks = models.TextField(blank=True, default='')
+    created_by = models.CharField(max_length=150, blank=True, default='')
 
     class Meta:
         verbose_name = 'Scrap Entry'

@@ -172,7 +172,7 @@ def post_sales_invoice(inv):
 def post_purchase_invoice(inv):
     if _skip(inv.status):
         return unpost('PurchaseInvoice', inv.pk)
-    taxable = dec(inv.taxable_amount)
+    taxable = dec(inv.taxable_amount) or dec(inv.derived_taxable())
     cg, sg, ig = dec(inv.cgst_amount), dec(inv.sgst_amount), dec(inv.igst_amount)
     total = dec(inv.grand_total)
     purch = get_ledger('Purchase - GST (OGS)' if ig > 0 else 'Purchase- GST Local', 'Purchase Accounts')

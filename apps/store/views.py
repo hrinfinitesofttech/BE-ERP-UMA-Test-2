@@ -7,6 +7,8 @@ from rest_framework import viewsets, permissions, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
 
+from . import stock as STK
+
 from .models import (
     ItemCategory,
     UOMMaster,
@@ -56,6 +58,46 @@ def _both_cases(d):
             parts = k.split('_')
             out.setdefault(parts[0] + ''.join(x[:1].upper() + x[1:] for x in parts[1:]), v)
     return out
+
+def _drop_taken_number(data, model, field, camel):
+    """A number counted in the browser may already exist on the server: then forget it, and the server numbers the
+    document itself (it used to be refused, and the stock movement silently never happened)."""
+    wanted = data.get('id') or data.get(field) or data.get(camel)
+    if wanted and model.all_objects.filter(Q(id=wanted) | Q(**{field: wanted})).exists():
+        for k in ('id', field, camel):
+            data.pop(k, None)
+    return data
+
+
+class StockDocumentMixin(SoftDeleteViewSetMixin):
+    """Deleting a stock document (GRN, issue, return, transfer, adjustment) takes back what it did to stock;
+    restoring it does it again. Refused with a clear message when the stock is no longer there."""
+    stock_ref = ''
+    stock_types = ()
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import ValidationError
+        ref = getattr(instance, self.stock_ref)
+        try:
+            with transaction.atomic():
+                STK.undo(ref, f'Cancelled {ref}', getattr(self.request.user, 'username', ''))
+                instance.delete(user=self.request.user)
+        except STK.StockError as ex:
+            raise ValidationError({'error': f'{ref} cannot be deleted: its stock is already used. {ex}'})
+
+    @action(detail=True, methods=['post'], url_path='restore')
+    def restore(self, request, pk=None):
+        obj = self._find_any(pk)
+        resp = SoftDeleteViewSetMixin.restore(self, request, pk)
+        if resp.status_code == 200 and obj is not None:
+            ref = getattr(obj, self.stock_ref)
+            try:
+                STK.undo(ref, f'Restored {ref}', getattr(request.user, 'username', ''), types=list(self.stock_types), sign=1)
+            except STK.StockError as ex:
+                obj.delete(user=request.user)
+                return Response({'error': f'{ref} cannot be restored: {ex}'}, status=status.HTTP_400_BAD_REQUEST)
+        return resp
+
 
 class ItemCategoryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = ItemCategory.objects.all().order_by('-id')
@@ -139,8 +181,17 @@ class ItemMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        with transaction.atomic():
+            self.perform_create(serializer)
+            item = serializer.instance
+            # "Stock Quantity" typed on the new item is its opening stock: it used to be dropped, so the item
+            # started at 0 on the server and later issues had nothing to take from
+            opening = STK._f(STK.line_value(data, 'currentStock', 'openingStock', 'stockQuantity'))
+            if opening > 0 and not STK.rows_for(item.item_code).exists():
+                STK.move(item.item_code, opening, 'Opening Stock', item.item_code,
+                         warehouse_id=STK.line_value(data, 'defaultWarehouseId', 'warehouseId') or 'WH-001',
+                         name=item.item_name, rate=item.unit_cost, by=getattr(request.user, 'username', ''), item=item)
+        return Response(self.get_serializer(item).data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=['post'], url_path='import-excel')
     def import_excel(self, request):
@@ -345,7 +396,9 @@ class WarehouseLocationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 logger = logging.getLogger(__name__)
 
 
-class GoodsReceiptNoteViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+class GoodsReceiptNoteViewSet(StockDocumentMixin, viewsets.ModelViewSet):
+    stock_ref = 'grn_number'
+    stock_types = ('GRN', 'QC Accepted')
     queryset = GoodsReceiptNote.objects.all().order_by('-created_at', '-id')
     serializer_class = GoodsReceiptNoteSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -358,6 +411,7 @@ class GoodsReceiptNoteViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         with self.__class__._create_lock:
             data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+            _drop_taken_number(data, GoodsReceiptNote, 'grn_number', 'grnNumber')
             if not data.get('id') and not data.get('grn_number') and not data.get('grnNumber'):
                 count = GoodsReceiptNote.all_objects.count() + 1
                 code = f"GRN-2026-{count:04d}"
@@ -400,72 +454,54 @@ class GoodsReceiptNoteViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             serializer.is_valid(raise_exception=True)
             grn = serializer.save()
 
-            # Update Stock Balance, Item Master, and Ledger for accepted items
-            for itm in (grn.items or []):
-                itm = _both_cases(itm)
-                item_code = str(itm.get('itemCode') or itm.get('item_code') or itm.get('partNumber') or 'ITM-01')
-                raw_name = str(itm.get('itemName') or itm.get('item_name') or itm.get('description') or item_code)
-                clean_name = raw_name.split(' (')[0].strip()
-                qty = float(itm.get('acceptedQuantity') or itm.get('acceptedQty') or itm.get('receivedQuantity') or itm.get('receivedQty') or itm.get('quantity') or 0.0)
-                rate = float(itm.get('unitPrice') or itm.get('unitRate') or itm.get('rate') or 0.0)
-
-                bal = StockBalance.objects.filter(item_code=item_code, warehouse_id=grn.warehouse_id).first()
-                if not bal:
-                    bal = StockBalance.objects.filter(Q(item_code=item_code) | Q(item_name=clean_name)).first()
-                if not bal:
-                    bal = StockBalance(
-                        id=f"stk-{item_code.lower()}",
-                        item_id=itm.get('itemId', item_code),
-                        item_code=item_code,
-                        item_name=clean_name,
-                        warehouse_id=grn.warehouse_id,
-                        quantity=0,
-                        available_quantity=0,
-                        unit_rate=rate,
-                    )
-                bal.quantity += qty
-                bal.available_quantity += qty
-                bal.total_value = bal.quantity * (bal.unit_rate or rate)
-                bal.save()
-
-                # Ensure ItemMaster is also created or updated with current stock
-                try:
-                    item_master = ItemMaster.objects.filter(Q(item_code=item_code) | Q(item_name=clean_name)).first()
-                    if not item_master:
-                        ItemMaster.objects.create(
-                            id=f"itm-{item_code.lower()}",
-                            item_code=item_code,
-                            item_name=clean_name,
-                            category=itm.get('category', 'Fasteners, Flanges & Hardware'),
-                            uom=itm.get('uom', 'PCS'),
-                            unit_cost=rate,
-                            status='Active'
-                        )
-                except Exception:
-                    pass
-
-                # Record in perpetual stock ledger
-                StockLedgerEntry.objects.update_or_create(
-                    id=f"ledg-{grn.grn_number.lower()}-{item_code.lower()}",
-                    defaults={
-                        'date': grn.date,
-                        'transaction_type': 'GRN',
-                        'reference_number': grn.grn_number,
-                        'item_id': itm.get('itemId', item_code),
-                        'item_code': item_code,
-                        'item_name': clean_name,
-                        'warehouse_id': grn.warehouse_id,
-                        'inward_quantity': qty,
-                        'outward_quantity': 0,
-                        'closing_quantity': bal.quantity,
-                        'unit_rate': rate,
-                        'total_amount': qty * rate,
-                        'performed_by': grn.received_by,
-                    }
-                )
+            # Stock comes in now only when no inspection is pending; otherwise on QC acceptance / "Inward to stock"
+            if str(grn.status or '').strip().lower() not in STK.PENDING_GRN:
+                _grn_inward(grn, getattr(request.user, 'username', ''))
 
             _update_po_receipt_status(grn)
             return Response(GoodsReceiptNoteSerializer(grn).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='inward')
+    def inward(self, request, pk=None):
+        """'Inward to stock' for a GRN that was waiting for inspection."""
+        grn = self.get_object()
+        n = _grn_inward(grn, getattr(request.user, 'username', ''))
+        if str(grn.status or '').strip().lower() in STK.PENDING_GRN:
+            grn.status = 'Accepted'
+            grn.save(update_fields=['status'])
+        return Response({'grnNumber': grn.grn_number, 'linesAdded': n, 'status': grn.status})
+
+
+def _grn_lines(grn):
+    for itm in (grn.items or []):
+        if isinstance(itm, dict):
+            yield _both_cases(itm)
+
+
+def _grn_inward(grn, by='', accepted=None):
+    """Put a GRN's accepted quantities into stock, once per item (a second call adds nothing).
+    accepted: {item code (lower): qty} from a QC inspection, else the quantities on the GRN lines."""
+    added = 0
+    for itm in _grn_lines(grn):
+        code, name, item = STK.resolve_code(itm)
+        if not code:
+            continue
+        if accepted is not None:
+            qty = accepted.get(code.lower(), accepted.get(str(STK.line_value(itm, 'itemCode') or '').lower(), 0))
+        else:
+            qty = STK._f(STK.line_value(itm, 'acceptedQuantity', 'acceptedQty', 'receivedQuantity', 'receivedQty', 'quantity'))
+        if qty <= 0 or STK.already_posted(grn.grn_number, code, ['GRN', 'QC Accepted']):
+            continue
+        rate = STK._f(STK.line_value(itm, 'unitPrice', 'unitRate', 'rate'))
+        if not item:
+            # a GRN line for an item that is not in the item master yet: create it, so its stock is visible
+            item = ItemMaster.objects.create(id=code[:64], item_code=code, item_name=name or code,
+                                             category=itm.get('category') or 'Raw Material', uom=itm.get('uom') or 'Nos',
+                                             unit_cost=rate, status='Active')
+        STK.move(code, qty, 'GRN' if accepted is None else 'QC Accepted', grn.grn_number, warehouse_id=grn.warehouse_id,
+                 name=name, rate=rate, date=grn.date, by=by or grn.received_by, item=item)
+        added += 1
+    return added
 
 
 def _update_po_receipt_status(grn):
@@ -498,6 +534,29 @@ def _update_po_receipt_status(grn):
         po.save(update_fields=['status'])
     except Exception:
         pass  # never block the GRN itself
+
+
+def _qc_to_stock(qc, by=''):
+    """A passed / partly passed inspection puts the accepted quantity of its GRN into stock (once)."""
+    result = str(qc.overall_result or '').strip().lower()
+    if not qc.grn_number or result not in ('pass', 'passed', 'accepted', 'partial', 'partially accepted', 'conditional'):
+        return
+    grn = GoodsReceiptNote.objects.filter(Q(grn_number=qc.grn_number) | Q(id=qc.grn_id or qc.grn_number)).first()
+    if not grn:
+        return
+    accepted = {}
+    for itm in (qc.items or []):
+        if isinstance(itm, dict):
+            itm = _both_cases(itm)
+            code, _, _ = STK.resolve_code(itm)
+            q = STK._f(STK.line_value(itm, 'acceptedQuantity', 'acceptedQty'))
+            if code and q > 0:
+                accepted[code.lower()] = accepted.get(code.lower(), 0) + q
+    if accepted:
+        _grn_inward(grn, by, accepted)
+        if str(grn.status or '').strip().lower() in STK.PENDING_GRN:
+            grn.status = 'Accepted' if result.startswith('pass') or result == 'accepted' else 'Partially Accepted'
+            grn.save(update_fields=['status'])
 
 
 class QCInspectionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -546,16 +605,19 @@ class QCInspectionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if not existing and data.get('grn_number'):
             existing = QCInspection.objects.filter(grn_number=data.get('grn_number')).first()
 
-        if existing:
-            serializer = self.get_serializer(existing, data=data, partial=True)
-            serializer.is_valid(raise_exception=True)
-            qc = serializer.save()
-            return Response(QCInspectionSerializer(qc).data, status=status.HTTP_200_OK)
-
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        qc = serializer.save()
-        return Response(QCInspectionSerializer(qc).data, status=status.HTTP_201_CREATED)
+        with transaction.atomic():
+            if existing:
+                serializer = self.get_serializer(existing, data=data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                qc = serializer.save()
+                code = status.HTTP_200_OK
+            else:
+                serializer = self.get_serializer(data=data)
+                serializer.is_valid(raise_exception=True)
+                qc = serializer.save()
+                code = status.HTTP_201_CREATED
+            _qc_to_stock(qc, getattr(request.user, 'username', ''))
+        return Response(QCInspectionSerializer(qc).data, status=code)
 
 
 class StockBalanceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -592,7 +654,9 @@ class StockReservationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         return Response(StockReservationSerializer(res).data, status=status.HTTP_201_CREATED)
 
 
-class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+class MaterialIssueViewSet(StockDocumentMixin, viewsets.ModelViewSet):
+    stock_ref = 'issue_number'
+    stock_types = ('Material Issue',)
     queryset = MaterialIssue.objects.all().order_by('-created_at', '-id')
     serializer_class = MaterialIssueSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -600,6 +664,7 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     @transaction.atomic
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        _drop_taken_number(data, MaterialIssue, 'issue_number', 'issueNumber')
         if not data.get('id') and not data.get('issue_number') and not data.get('issueNumber'):
             n = MaterialIssue.all_objects.count() + 1
             code = f"ISSUE-2026-{n:04d}"
@@ -614,7 +679,7 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if 'issue_number' not in data:
             data['issue_number'] = data.get('issueNumber') or data.get('id')
         if 'project_id' not in data:
-            data['project_id'] = data.get('projectId') or 'PRJ-2026-0001'
+            data['project_id'] = data.get('projectId') or ''
         if 'job_number' not in data:
             data['job_number'] = data.get('jobId') or data.get('jobNumber') or data.get('job_number') or ''
         if 'work_order_id' not in data:
@@ -642,8 +707,7 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if 'status' not in data:
             data['status'] = data.get('status') or 'Fully Issued'
 
-        # Guard: never issue more than is physically in stock (previously clamped silently to 0)
-        shortages = []
+        # Guard: never issue more than is in stock (all warehouses of the item together)
         _pre_items = data.get('items') or []
         if isinstance(_pre_items, str):
             try:
@@ -651,93 +715,28 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 _pre_items = _json.loads(_pre_items)
             except Exception:
                 _pre_items = []
-        for _itm in (_pre_items if isinstance(_pre_items, list) else []):
-            if not isinstance(_itm, dict):
-                continue
-            _code = str(_itm.get('itemCode') or _itm.get('item_code') or _itm.get('itemId') or _itm.get('item_id') or '').strip()
-            if not _code:
-                continue
-            try:
-                _qty = float(_itm.get('issuedQty') or _itm.get('issued_qty') or _itm.get('issuedQuantity') or _itm.get('issued_quantity') or _itm.get('quantity') or 0)
-            except (TypeError, ValueError):
-                _qty = 0
-            _bal = StockBalance.objects.filter(item_code__iexact=_code).first()
-            if _bal and _qty > float(_bal.quantity or 0) + 1e-9:
-                shortages.append(f"{_bal.item_name or _code}: requested {_qty:g}, in stock {float(_bal.quantity or 0):g}")
+        _pre_items = [_both_cases(x) for x in (_pre_items if isinstance(_pre_items, list) else []) if isinstance(x, dict)]
+        qty_keys = ('issuedQuantity', 'issuedQty', 'quantity')
+        shortages = STK.check_outward(_pre_items, qty_keys)
         if shortages:
-            return Response(
-                {'error': 'Insufficient stock for material issue.', 'shortages': shortages},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return Response({'error': 'Not enough stock for this issue: ' + '; '.join(shortages), 'shortages': shortages},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
         issue = serializer.save()
 
-        # Deduct from Stock Balance and log outward in Stock Ledger
-        raw_items = data.get('items') or getattr(issue, 'items', []) or []
-        if isinstance(raw_items, str):
-            try:
-                import json
-                raw_items = json.loads(raw_items)
-            except Exception:
-                raw_items = []
-        if not isinstance(raw_items, list):
-            raw_items = [raw_items]
-
-        for itm in raw_items:
-            if isinstance(itm, str):
-                try:
-                    import json
-                    itm = json.loads(itm)
-                except Exception:
-                    itm = {}
-            if not isinstance(itm, dict):
-                continue
-            itm = _both_cases(itm)
-            item_code = itm.get('itemCode') or itm.get('item_code') or itm.get('itemId') or itm.get('item_id') or ''
-            item_code_clean = str(item_code).strip()
-            qty = float(itm.get('issuedQty') or itm.get('issued_qty') or itm.get('issuedQuantity') or itm.get('issued_quantity') or itm.get('quantity') or 0)
-            rate = float(itm.get('unitPrice') or itm.get('unit_price') or itm.get('unitRate') or itm.get('unit_rate') or itm.get('standardCost') or itm.get('standard_cost') or 0)
-
-            bal = StockBalance.objects.filter(item_code__iexact=item_code_clean).first() or \
-                  StockBalance.objects.filter(id__iexact=item_code_clean).first() or \
-                  StockBalance.objects.filter(item_id__iexact=item_code_clean).first()
-            if not bal and item_code_clean:
-                bal = StockBalance.objects.filter(item_code__icontains=item_code_clean).first() or \
-                      StockBalance.objects.filter(id__icontains=item_code_clean).first()
-            if not bal and itm.get('itemName'):
-                bal = StockBalance.objects.filter(item_name__icontains=str(itm.get('itemName')).strip()).first()
-            if bal:
-                bal.quantity = max(0.0, float(bal.quantity) - qty)
-                if getattr(bal, 'reserved_quantity', 0) > 0:
-                    bal.reserved_quantity = max(0.0, float(bal.reserved_quantity) - qty)
-                bal.available_quantity = max(0.0, float(bal.quantity) - float(bal.reserved_quantity or 0))
-                bal.total_value = float(bal.quantity) * float(bal.unit_rate or rate)
-                bal.save()
-
-                ledg_id = f"ledg-{str(issue.issue_number).lower()}-{item_code_clean.lower()}-{int(datetime.now().timestamp())}"
-                try:
-                    StockLedgerEntry.objects.update_or_create(
-                        id=ledg_id,
-                        defaults={
-                            'date': issue.issue_date,
-                            'transaction_type': 'Material Issue',
-                            'reference_number': issue.issue_number,
-                            'item_id': bal.item_id or bal.id,
-                            'item_code': bal.item_code or item_code_clean,
-                            'item_name': bal.item_name,
-                            'warehouse_id': issue.warehouse_id,
-                            'inward_quantity': 0,
-                            'outward_quantity': qty,
-                            'closing_quantity': bal.quantity,
-                            'unit_rate': bal.unit_rate or rate,
-                            'total_amount': qty * (bal.unit_rate or rate),
-                            'performed_by': issue.issued_to,
-                        }
-                    )
-                except Exception:
-                    pass
+        # Take the issued quantities out of stock (exact item, never below zero) and log them in the stock ledger
+        try:
+            for itm in _pre_items:
+                qty = STK._f(STK.line_value(itm, *qty_keys))
+                code, name, item = STK.resolve_code(itm)
+                if qty > 0 and code:
+                    STK.move(code, -qty, 'Material Issue', issue.issue_number, warehouse_id=issue.warehouse_id, name=name,
+                             rate=STK.line_value(itm, 'unitPrice', 'unitRate'), date=issue.issue_date, by=issue.issued_to, item=item)
+        except STK.StockError as ex:
+            transaction.set_rollback(True)
+            return Response({'error': str(ex)}, status=status.HTTP_400_BAD_REQUEST)
 
         if issue.job_number:
             try:
@@ -763,15 +762,23 @@ class MaterialIssueViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         return Response(MaterialIssueSerializer(issue).data, status=status.HTTP_201_CREATED)
 
 
-class MaterialReturnViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+class MaterialReturnViewSet(StockDocumentMixin, viewsets.ModelViewSet):
+    stock_ref = 'return_number'
+    stock_types = ('Material Return',)
     queryset = MaterialReturn.objects.all().order_by('-created_at', '-id')
     serializer_class = MaterialReturnSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        _drop_taken_number(data, MaterialReturn, 'return_number', 'returnNumber')
         if not data.get('id') and not data.get('return_number') and not data.get('returnNumber'):
-            code = f"RET-2026-{MaterialReturn.all_objects.count() + 1:04d}"
+            n = MaterialReturn.all_objects.count() + 1
+            code = f"RET-2026-{n:04d}"
+            while MaterialReturn.all_objects.filter(Q(id=code) | Q(return_number=code)).exists():
+                n += 1
+                code = f"RET-2026-{n:04d}"
             data['id'] = code
             data['return_number'] = code
         elif not data.get('id'):
@@ -788,7 +795,7 @@ class MaterialReturnViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if 'material_issue_number' not in data:
             data['material_issue_number'] = data.get('materialIssueNumber') or data.get('issueNo') or data.get('material_issue_number') or ''
         if 'returned_by' not in data:
-            data['returned_by'] = data.get('returnedBy') or data.get('returned_by') or 'Ketan Parmar (Shop Supervisor)'
+            data['returned_by'] = data.get('returnedBy') or data.get('returned_by') or (request.user.get_full_name() or request.user.username)
         if 'received_by' not in data:
             data['received_by'] = data.get('receivedBy') or data.get('received_by') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', ''))
         if 'department' not in data:
@@ -806,63 +813,61 @@ class MaterialReturnViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if 'status' not in data:
             data['status'] = data.get('status') or 'Completed'
 
-        # Validate that return quantity does not exceed issued quantity
+        # Material can only come back from an issue slip, and never more than that slip issued minus what already came back
+        issue_no = str(data.get('material_issue_number') or '').strip()
+        issue = MaterialIssue.objects.filter(Q(issue_number=issue_no) | Q(id=issue_no)).first() if issue_no else None
+        if not issue:
+            return Response({'error': 'Select the material issue slip this material was issued on (no such issue slip found).'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        issued_by_code = {}
+        for ln in (issue.items or []):
+            if isinstance(ln, dict):
+                c, _, _ = STK.resolve_code(ln)
+                q = STK._f(STK.line_value(ln, 'issuedQuantity', 'issuedQty', 'quantity'))
+                if c:
+                    issued_by_code[c.lower()] = issued_by_code.get(c.lower(), 0) + q
+        returned_by_code = {}
+        for old_ret in MaterialReturn.objects.filter(material_issue_number__in=[issue.issue_number, issue.id]):
+            for ln in (old_ret.items or []):
+                if isinstance(ln, dict):
+                    c, _, _ = STK.resolve_code(ln)
+                    if c:
+                        returned_by_code[c.lower()] = returned_by_code.get(c.lower(), 0) + STK._f(STK.line_value(ln, 'returnQuantity', 'returnQty', 'quantity'))
+        asked = {}
         for itm in (data.get('items') or []):
-            itm = _both_cases(itm)
-            item_code = itm.get('itemCode') or itm.get('item_code') or 'Item'
-            qty = float(itm.get('returnQty') or itm.get('returnQuantity') or itm.get('quantity', 0))
-            issued = float(itm.get('issuedQty') or itm.get('issuedQuantity', 0))
-            if issued > 0 and qty > issued:
-                return Response(
-                    {'error': f"Return quantity ({qty}) cannot exceed issued quantity ({issued}) for item {item_code}."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+            if not isinstance(itm, dict):
+                continue
+            c, name, _ = STK.resolve_code(itm)
+            q = STK._f(STK.line_value(itm, 'returnQuantity', 'returnQty', 'quantity'))
+            if q <= 0:
+                continue
+            if not c or c.lower() not in issued_by_code:
+                return Response({'error': f"{name or c or 'This item'} was not issued on {issue.issue_number}."}, status=status.HTTP_400_BAD_REQUEST)
+            asked[c.lower()] = asked.get(c.lower(), 0) + q
+            left = issued_by_code[c.lower()] - returned_by_code.get(c.lower(), 0)
+            if asked[c.lower()] > left + 1e-9:
+                return Response({'error': f"{name or c}: issued {issued_by_code[c.lower()]:g} on {issue.issue_number}, already returned "
+                                          f"{returned_by_code.get(c.lower(), 0):g}, so at most {max(left, 0):g} can come back."},
+                                status=status.HTTP_400_BAD_REQUEST)
+        if not asked:
+            return Response({'error': 'Enter a return quantity.'}, status=status.HTTP_400_BAD_REQUEST)
+        data['material_issue_number'] = issue.issue_number
 
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
         ret = serializer.save()
 
-        # Inward usable returned material back into Stock Balance and log in Stock Ledger
+        # Returned material goes back into stock
         for itm in (ret.items or []):
+            if not isinstance(itm, dict):
+                continue
             itm = _both_cases(itm)
-            item_code = itm.get('itemCode') or itm.get('item_code')
-            qty = float(itm.get('returnQty') or itm.get('returnQuantity') or itm.get('quantity', 0))
-            rate = float(itm.get('unitPrice') or itm.get('unitRate') or itm.get('standardCost', 0))
-
-            bal = StockBalance.objects.filter(item_code=item_code).first()
-            if not bal:
-                bal = StockBalance(
-                    id=f"stk-{item_code.lower()}",
-                    item_id=itm.get('itemId', item_code),
-                    item_code=item_code,
-                    item_name=itm.get('itemName', item_code),
-                    warehouse_id=ret.warehouse_id,
-                    warehouse_name=ret.warehouse_name,
-                    quantity=0,
-                    available_quantity=0,
-                    unit_rate=rate,
-                )
-            bal.quantity += qty
-            bal.available_quantity += qty
-            bal.total_value = bal.quantity * (bal.unit_rate or rate)
-            bal.save()
-
-            StockLedgerEntry.objects.create(
-                id=f"ledg-{ret.return_number.lower()}-{item_code.lower()}",
-                date=ret.return_date,
-                transaction_type='Material Return',
-                reference_number=ret.return_number,
-                item_id=bal.item_id,
-                item_code=item_code,
-                item_name=bal.item_name,
-                warehouse_id=ret.warehouse_id,
-                inward_quantity=qty,
-                outward_quantity=0,
-                closing_quantity=bal.quantity,
-                unit_rate=bal.unit_rate or rate,
-                total_amount=qty * (bal.unit_rate or rate),
-                performed_by=ret.returned_by,
-            )
+            qty = STK._f(STK.line_value(itm, 'returnQuantity', 'returnQty', 'quantity'))
+            code, name, item = STK.resolve_code(itm)
+            if qty > 0 and code:
+                STK.move(code, qty, 'Material Return', ret.return_number, warehouse_id=ret.warehouse_id, name=name,
+                         rate=STK.line_value(itm, 'unitPrice', 'unitRate', 'standardCost'), date=ret.return_date,
+                         by=ret.returned_by, item=item)
 
         return Response(MaterialReturnSerializer(ret).data, status=status.HTTP_201_CREATED)
 
@@ -878,16 +883,45 @@ class ScrapEntryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     serializer_class = ScrapEntrySerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def create(self, request, *args, **kwargs):
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        _drop_taken_number(data, ScrapEntry, 'scrap_number', 'scrapNumber')
+        no = data.get('scrap_number') or data.get('scrapNumber')
+        if not no:
+            seq = ScrapEntry.all_objects.count() + 1
+            no = f"SCR-{datetime.now().year}-{seq:04d}"
+            while ScrapEntry.all_objects.filter(Q(scrap_number=no) | Q(id=no)).exists():
+                seq += 1
+                no = f"SCR-{datetime.now().year}-{seq:04d}"
+        data['scrap_number'] = no
+        if not data.get('id') or ScrapEntry.all_objects.filter(id=data.get('id')).exists():
+            data['id'] = no
+        data['date'] = data.get('date') or data.get('entry_date') or data.get('entryDate') or datetime.now().strftime('%Y-%m-%d')
+        data['created_by'] = data.get('created_by') or data.get('createdBy') or (request.user.get_full_name() or request.user.username)
+        if float(data.get('quantity') or 0) <= 0:
+            return Response({'error': 'Scrap quantity must be more than 0.'}, status=status.HTTP_400_BAD_REQUEST)
+        s = self.get_serializer(data=data)
+        s.is_valid(raise_exception=True)
+        s.save()
+        return Response(s.data, status=status.HTTP_201_CREATED)
 
-class StockTransferViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+
+class StockTransferViewSet(StockDocumentMixin, viewsets.ModelViewSet):
+    stock_ref = 'transfer_number'
+    stock_types = ('Stock Transfer Out', 'Stock Transfer In')
     queryset = StockTransfer.objects.all().order_by('-created_at')
     serializer_class = StockTransferSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        _drop_taken_number(data, StockTransfer, 'transfer_number', 'transferNumber')
         if not data.get('id') and not data.get('transfer_number') and not data.get('transferNumber'):
-            code = f"TRN-2026-{StockTransfer.all_objects.count() + 1:04d}"
+            n = StockTransfer.all_objects.count() + 1
+            code = f"TRN-2026-{n:04d}"
+            while StockTransfer.all_objects.filter(Q(id=code) | Q(transfer_number=code)).exists():
+                n += 1
+                code = f"TRN-2026-{n:04d}"
             data['id'] = code
             data['transfer_number'] = code
         elif not data.get('id'):
@@ -911,82 +945,63 @@ class StockTransferViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             data['to_location_code'] = data.get('toLocationCode') or ''
         if 'reason' not in data:
             data['reason'] = data.get('reason') or ''
-        if 'requested_by' not in data:
-            data['requested_by'] = data.get('requestedBy') or ''
+        if not data.get('requested_by'):
+            data['requested_by'] = data.get('requestedBy') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', '')) or 'Store'
         if 'approved_by' not in data:
             data['approved_by'] = data.get('approvedBy') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', ''))
         if 'status' not in data:
             data['status'] = data.get('status') or 'Completed'
 
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        trn = serializer.save()
-
-        # Update stock balances: deduct from source warehouse, add to destination warehouse
-        for itm in (trn.items or []):
-            itm = _both_cases(itm)
-            item_code = itm.get('itemCode') or itm.get('item_code')
-            qty = float(itm.get('quantity') or 0)
-            if not item_code or qty <= 0:
+        # the source warehouse must really hold what is moved
+        lines = [_both_cases(x) for x in (data.get('items') or []) if isinstance(x, dict)]
+        src = str(data.get('from_warehouse_id') or '').strip().lower()
+        problems = []
+        for itm in lines:
+            qty = STK._f(STK.line_value(itm, 'quantity', 'transferQuantity'))
+            code, name, _ = STK.resolve_code(itm)
+            if qty <= 0 or not code:
                 continue
+            rows = list(STK.rows_for(code))
+            here = sum(STK._f(r.quantity) for r in rows if r.warehouse_id.lower() == src)
+            if qty > here + 1e-9:
+                where = ', '.join(f"{r.warehouse_id}: {STK._f(r.quantity):g}" for r in rows if STK._f(r.quantity)) or 'none'
+                problems.append(f"{name or code}: asked {qty:g}, in {data.get('from_warehouse_id')} {here:g} (stock by warehouse: {where})")
+        if problems:
+            return Response({'error': 'Not enough stock in the source warehouse: ' + '; '.join(problems)}, status=status.HTTP_400_BAD_REQUEST)
 
-            # Deduct from source
-            src_bal = StockBalance.objects.filter(item_code=item_code, warehouse_id=trn.from_warehouse_id).first()
-            if src_bal:
-                src_bal.quantity = max(0, src_bal.quantity - qty)
-                src_bal.available_quantity = max(0, src_bal.available_quantity - qty)
-                src_bal.total_value = src_bal.quantity * (src_bal.unit_rate or 0)
-                src_bal.save()
-
-            # Add to destination
-            dest_bal = StockBalance.objects.filter(item_code=item_code, warehouse_id=trn.to_warehouse_id).first()
-            if not dest_bal:
-                dest_bal = StockBalance(
-                    id=f"stk-{item_code.lower()}-{trn.to_warehouse_id.lower()}",
-                    item_id=itm.get('itemId', item_code),
-                    item_code=item_code,
-                    item_name=itm.get('itemName', item_code),
-                    warehouse_id=trn.to_warehouse_id,
-                    warehouse_name=trn.to_warehouse_name,
-                    quantity=0,
-                    available_quantity=0,
-                    unit_rate=src_bal.unit_rate if src_bal else 0,
-                )
-            dest_bal.quantity += qty
-            dest_bal.available_quantity += qty
-            dest_bal.total_value = dest_bal.quantity * (dest_bal.unit_rate or 0)
-            dest_bal.save()
-
-            # Log in stock ledger
-            StockLedgerEntry.objects.create(
-                id=f"ledg-{trn.transfer_number.lower()}-{item_code.lower()}",
-                date=trn.transfer_date,
-                transaction_type='Stock Transfer',
-                reference_number=trn.transfer_number,
-                item_id=itm.get('itemId', item_code),
-                item_code=item_code,
-                item_name=itm.get('itemName', item_code),
-                warehouse_id=trn.to_warehouse_id,
-                inward_quantity=qty,
-                outward_quantity=qty,
-                closing_quantity=dest_bal.quantity,
-                unit_rate=dest_bal.unit_rate,
-                total_amount=qty * dest_bal.unit_rate,
-                performed_by=trn.requested_by,
-            )
+        with transaction.atomic():
+            serializer = self.get_serializer(data=data)
+            serializer.is_valid(raise_exception=True)
+            trn = serializer.save()
+            for itm in lines:
+                qty = STK._f(STK.line_value(itm, 'quantity', 'transferQuantity'))
+                code, name, item = STK.resolve_code(itm)
+                if qty <= 0 or not code:
+                    continue
+                STK.move(code, -qty, 'Stock Transfer Out', trn.transfer_number, warehouse_id=trn.from_warehouse_id, name=name,
+                         date=trn.transfer_date, by=trn.requested_by, item=item)
+                STK.move(code, qty, 'Stock Transfer In', trn.transfer_number, warehouse_id=trn.to_warehouse_id,
+                         warehouse_name=trn.to_warehouse_name, name=name, date=trn.transfer_date, by=trn.requested_by, item=item)
 
         return Response(StockTransferSerializer(trn).data, status=status.HTTP_201_CREATED)
 
 
-class StockAdjustmentViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+class StockAdjustmentViewSet(StockDocumentMixin, viewsets.ModelViewSet):
+    stock_ref = 'adjustment_number'
+    stock_types = ('Stock Adjustment',)
     queryset = StockAdjustment.objects.all().order_by('-created_at')
     serializer_class = StockAdjustmentSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        _drop_taken_number(data, StockAdjustment, 'adjustment_number', 'adjustmentNumber')
         if not data.get('id') and not data.get('adjustment_number') and not data.get('adjustmentNumber'):
-            code = f"ADJ-2026-{StockAdjustment.all_objects.count() + 1:04d}"
+            n = StockAdjustment.all_objects.count() + 1
+            code = f"ADJ-2026-{n:04d}"
+            while StockAdjustment.all_objects.filter(Q(id=code) | Q(adjustment_number=code)).exists():
+                n += 1
+                code = f"ADJ-2026-{n:04d}"
             data['id'] = code
             data['adjustment_number'] = code
         elif not data.get('id'):
@@ -1028,39 +1043,33 @@ class StockAdjustmentViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if 'status' not in data:
             data['status'] = data.get('status') or 'Approved'
 
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        adj = serializer.save()
-
-        # Update stock balance to match physical quantity
-        item_code = adj.item_code
-        if item_code:
-            bal = StockBalance.objects.filter(item_code=item_code).first()
-            if bal:
-                bal.quantity = adj.physical_quantity
-                bal.available_quantity = max(0, bal.quantity - bal.reserved_quantity)
-                bal.total_value = bal.quantity * (bal.unit_rate or adj.unit_price)
-                bal.save()
-
-            # Record in stock ledger
-            inward = adj.difference_quantity if adj.difference_quantity > 0 else 0
-            outward = abs(adj.difference_quantity) if adj.difference_quantity < 0 else 0
-            StockLedgerEntry.objects.create(
-                id=f"ledg-{adj.adjustment_number.lower()}-{item_code.lower()}",
-                date=adj.adjustment_date,
-                transaction_type='Stock Adjustment',
-                reference_number=adj.adjustment_number,
-                item_id=adj.item_id,
-                item_code=item_code,
-                item_name=adj.item_name,
-                warehouse_id=adj.warehouse_id,
-                inward_quantity=inward,
-                outward_quantity=outward,
-                closing_quantity=adj.physical_quantity,
-                unit_rate=adj.unit_price,
-                total_amount=abs(adj.adjustment_value),
-                performed_by=adj.approved_by,
-            )
+        # A count says what is physically in the warehouse: the change is counted against the SERVER's stock there
+        # (the screen's "system quantity" can be out of date), and the ledger records that real change
+        code, name, item = STK.resolve_code({'itemCode': data.get('item_code'), 'itemId': data.get('item_id'), 'itemName': data.get('item_name')})
+        if not code:
+            return Response({'error': 'Pick the item to adjust.'}, status=status.HTTP_400_BAD_REQUEST)
+        wid = str(data.get('warehouse_id') or '').strip()
+        rows = list(STK.rows_for(code))
+        in_wh = [r for r in rows if r.warehouse_id.lower() == wid.lower()]
+        if not in_wh and len(rows) == 1:
+            wid, in_wh = rows[0].warehouse_id, rows                   # the item lives in one place: that is the one counted
+        current = sum(STK._f(r.quantity) for r in in_wh)
+        physical = STK._f(data.get('physical_quantity'))
+        if physical < 0:
+            return Response({'error': 'Physical quantity cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+        diff = physical - current
+        data.update({'item_code': code, 'item_name': name or data.get('item_name') or code, 'warehouse_id': wid or data.get('warehouse_id'),
+                     'system_quantity': current, 'difference_quantity': diff,
+                     'adjustment_value': diff * STK._f(data.get('unit_price'))})
+        with transaction.atomic():
+            serializer = self.get_serializer(data=data)
+            serializer.is_valid(raise_exception=True)
+            adj = serializer.save()
+            if abs(diff) > 1e-9:
+                # a shortfall is never more than this warehouse holds (physical >= 0), so it comes from here only
+                STK.move(code, diff, 'Stock Adjustment', adj.adjustment_number, warehouse_id=adj.warehouse_id,
+                         warehouse_name=adj.warehouse_name, name=adj.item_name, rate=adj.unit_price, date=adj.adjustment_date,
+                         by=adj.approved_by, item=item)
 
         return Response(StockAdjustmentSerializer(adj).data, status=status.HTTP_201_CREATED)
 

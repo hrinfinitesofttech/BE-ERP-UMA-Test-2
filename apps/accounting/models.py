@@ -155,9 +155,22 @@ class PurchaseInvoice(SoftDeleteModel):
     def __str__(self):
         return f"{self.invoice_number} - {self.supplier_name}"
 
+    def derived_taxable(self):
+        """Taxable value for bills saved without one (older screens): the lines, else the total less GST."""
+        from decimal import Decimal as _D
+        lines = sum((_D(str(i.get('quantity') or i.get('qty') or 0)) * _D(str(i.get('unitPrice') or i.get('unit_price') or i.get('rate') or 0))
+                     for i in (self.items or []) if isinstance(i, dict)), _D('0'))
+        taxes = sum((_D(str(x or 0)) for x in (self.cgst_amount, self.sgst_amount, self.igst_amount)), _D('0'))
+        gross = _D(str(self.grand_total or 0)) - taxes
+        if lines > 0 and (gross <= 0 or abs(lines - gross) < 1):
+            return lines
+        return max(gross, _D('0'))
+
     def save(self, *args, **kwargs):
         # outstanding always follows the total and what was paid, whichever screen created the document
         from decimal import Decimal as _D
+        if not _D(str(self.taxable_amount or 0)):
+            self.taxable_amount = self.derived_taxable()
         self.outstanding_amount = max(_D('0'), _D(str(self.grand_total or 0)) - _D(str(self.paid_amount or 0)))
         super().save(*args, **kwargs)
 

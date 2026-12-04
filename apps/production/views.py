@@ -595,9 +595,16 @@ class ProductionMaterialRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelVie
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        req_num = data.get('request_number') or data.get('requestNumber') or data.get('issue_number') or data.get('issueNumber') or f"ISS-{datetime.now().year}-{ProductionMaterialRequest.all_objects.count() + 1:04d}"
-        
-        data['id'] = data.get('id') or req_num
+        req_num = data.get('request_number') or data.get('requestNumber') or data.get('issue_number') or data.get('issueNumber')
+        taken = lambda n: ProductionMaterialRequest.all_objects.filter(Q(id=n) | Q(request_number=n)).exists()
+        if not req_num or taken(req_num):        # never refuse a slip because its number was already used: give the next free one
+            seq = ProductionMaterialRequest.all_objects.count() + 1
+            req_num = f"ISS-{datetime.now().year}-{seq:04d}"
+            while taken(req_num):
+                seq += 1
+                req_num = f"ISS-{datetime.now().year}-{seq:04d}"
+        if not data.get('id') or taken(data.get('id')):
+            data['id'] = req_num
         data['request_number'] = req_num
         data['job_number'] = data.get('job_number') or data.get('jobNumber') or data.get('job_id') or data.get('jobId', '')
         data['job_id'] = data['job_number']

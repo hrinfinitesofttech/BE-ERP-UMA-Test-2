@@ -199,8 +199,8 @@ class EInvoiceGenerateView(APIView):
         try:
             provider = get_provider(s)
             payload = T.einvoice_payload(inv)
-            if s.sandbox and getattr(provider, 'gstin', ''):
-                payload['SellerDtls']['Gstin'] = provider.gstin       # the test account only accepts its own GSTIN
+            if s.sandbox and hasattr(provider, 'sandbox_payload'):
+                payload = provider.sandbox_payload(payload)          # the test account only accepts its own seller
             res = provider.generate_irn(payload)
         except (ProviderNotConnected, ProviderError) as e:
             return _fail(e)
