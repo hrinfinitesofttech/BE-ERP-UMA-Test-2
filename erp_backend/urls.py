@@ -367,6 +367,7 @@ urlpatterns = [
     path('api/company/', CompanySettingView.as_view(), name='api-company'),
     path('api/deleted-records/', DeletedRecordsView.as_view(), name='api-deleted-records'),
     path('api/batch/', batch_views.batch, name='api-batch'),
+    path('api/data-changes/', batch_views.data_changes, name='api-data-changes'),
     path('api/health/', SystemHealthView.as_view(), name='api-health'),
     path('api/system/health/', SystemHealthView.as_view(), name='api-system-health'),
     path('api/system/deploy/', SystemDeployView.as_view(), name='api-system-deploy'),

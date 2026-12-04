@@ -15,6 +15,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from . import response_cache
+
 MAX_REQUESTS = 40
 _factory = APIRequestFactory()
 
@@ -27,6 +29,10 @@ def _run(user, token, path):
         match = resolve(full.split('?')[0])
     except Resolver404:
         return 404, b'{"error":"not found"}'
+    return response_cache.run_cached(user, full, lambda: _build(match, full, user, token))
+
+
+def _build(match, full, user, token):
     sub = _factory.get(full, HTTP_ACCEPT='application/json')
     force_authenticate(sub, user=user, token=token)
     try:
@@ -56,3 +62,11 @@ def batch(request):
         status, body = _run(request.user, request.auth, path)
         parts.append(b'%s:{"status":%d,"data":%s}' % (json.dumps(rid).encode(), status, body))
     return HttpResponse(b'{' + b','.join(parts) + b'}', content_type='application/json')
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def data_changes(request):
+    """GET /api/data-changes/ -> {"changed": <number>}: the number grows whenever data is saved. The screens ask this
+    tiny question every few seconds and only reload their lists when the answer is different."""
+    return Response({'changed': str(response_cache.last_change())})

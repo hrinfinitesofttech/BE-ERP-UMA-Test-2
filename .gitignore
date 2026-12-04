@@ -27,3 +27,4 @@ db.sqlite3-journal
 .idea/
 *.swp
 .django_secret_key
+.data_version

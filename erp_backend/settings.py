@@ -98,6 +98,7 @@ MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.middleware.gzip.GZipMiddleware',  # lists such as attendance / stock are MBs of JSON: ~10x smaller on the wire
+    'erp_backend.response_cache.ResponseCacheMiddleware',  # finished list answers kept until any data changes
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
