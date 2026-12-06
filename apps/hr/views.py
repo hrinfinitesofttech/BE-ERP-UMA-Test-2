@@ -721,7 +721,71 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             'employees': result_list,
         })
 
-    @action(detail=False, methods=['get'], url_path='employee-detail')
+    @action(detail=False, methods=['get'], url_path='count-report')
+    def count_report(self, request):
+        """Per-employee Late / Early Check-Out / WFH / PL-SL-CL / LWP counts for a date range (default: last 12 months)."""
+        from datetime import datetime, date, timedelta
+        from collections import defaultdict
+
+        def parse(v):
+            for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y'):
+                try:
+                    return datetime.strptime((v or '').strip(), fmt).date()
+                except ValueError:
+                    pass
+            return None
+
+        today = date.today()
+        end = parse(request.query_params.get('to_date') or request.query_params.get('toDate')) or today
+        start = parse(request.query_params.get('from_date') or request.query_params.get('fromDate')) or (end - timedelta(days=365))
+        if start > end:
+            start, end = end, start
+
+        users = User.objects.filter(is_active=True, deleted_at__isnull=True).exclude(username='e2e_admin')
+        user = request.user
+        if not (is_super_admin(user) or is_admin(user)):
+            users = users.filter(department_name=user.department_name) if (is_department_manager(user) and user.department_name) else users.filter(id=user.id)
+        users = list(users.order_by('first_name', 'username'))
+        ids = {u.id for u in users}
+        machine = {m.machine_emp_code: m.employee_id for m in BiometricEmployeeMapping.objects.filter(is_active=True)}
+
+        counts = defaultdict(lambda: {'late': 0, 'early': 0, 'wfh': 0, 'leave': 0, 'lwp': 0})
+        seen = set()
+        for r in AttendanceRecord.objects.filter(date__gte=start, date__lte=end):
+            eid = r.employee_id if r.employee_id in ids else machine.get(str(r.employee_id).replace('EMP-', ''), r.employee_id)
+            if eid not in ids or (eid, r.date) in seen:
+                continue
+            seen.add((eid, r.date))
+            if r.status == 'Late' or (r.late_minutes or 0) > 0:
+                counts[eid]['late'] += 1
+            if (r.early_checkout_minutes or 0) > 0:
+                counts[eid]['early'] += 1
+        unpaid_kw = _unpaid_keywords()
+        for w in WFHRequest.objects.filter(status='Approved', from_date__lte=end, to_date__gte=start):
+            if w.employee_id in ids:
+                counts[w.employee_id]['wfh'] += (min(w.to_date, end) - max(w.from_date, start)).days + 1
+        off = weekly_off_weekday()
+        holidays = set(Holiday.objects.filter(holiday_date__gte=start, holiday_date__lte=end).values_list('holiday_date', flat=True))
+        for l in LeaveRequest.objects.filter(status='Approved', from_date__lte=end, to_date__gte=start):
+            if l.employee_id not in ids:
+                continue
+            kind = _leave_kind(l.leave_name, unpaid_kw)
+            cur, fin = max(l.from_date, start), min(l.to_date, end)
+            while cur <= fin:
+                if cur.weekday() != off and cur not in holidays:
+                    counts[l.employee_id]['lwp' if kind == 'LWP' else 'leave'] += 1
+                cur += timedelta(days=1)
+
+        rows = []
+        for u in users:
+            c = counts[u.id]
+            rows.append({'employeeId': u.id, 'name': u.name if getattr(u, 'name', '') else (f"{u.first_name} {u.last_name}".strip() or u.username),
+                         'department': u.department_name or '', 'late': c['late'], 'earlyCheckOut': c['early'], 'wfh': c['wfh'],
+                         'plSlCl': c['leave'], 'lwp': c['lwp']})
+        totals = {'totalEmployees': len(rows), 'late': sum(r['late'] for r in rows), 'earlyCheckOut': sum(r['earlyCheckOut'] for r in rows),
+                  'wfh': sum(r['wfh'] for r in rows), 'plSlCl': sum(r['plSlCl'] for r in rows), 'lwp': sum(r['lwp'] for r in rows)}
+        return Response({'fromDate': start.isoformat(), 'toDate': end.isoformat(), 'totals': totals, 'employees': rows})
+
     @action(detail=False, methods=['get'], url_path='employee-detail')
     def employee_detail(self, request):
         """
@@ -826,6 +890,16 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 while cur <= fin:
                     leave_map[cur] = l.leave_name or 'Approved Leave'
                     cur += timedelta(days=1)
+
+        # Approved work-from-home days
+        wfh_days = set()
+        for w in WFHRequest.objects.filter(employee_id=emp.id, status='Approved', from_date__lte=end_date, to_date__gte=start_date):
+            cur = max(w.from_date, start_date)
+            while cur <= min(w.to_date, end_date):
+                wfh_days.add(cur)
+                cur += timedelta(days=1)
+        unpaid_kw = _unpaid_keywords()
+        early_out_count = wfh_count = pl_count = lwp_count = late_in_count = 0
 
         # Preload Raw Punch Logs
         punch_filter = Q(erp_employee=emp)
@@ -941,6 +1015,19 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 remarks = weekly_off_name()
                 weekly_off_count += 1
 
+            elif curr_date in wfh_days:
+                status_val = 'WFH'
+                first_in = ''
+                last_out = ''
+                punch_count = 0
+                wh = 0.0
+                ot = 0.0
+                lm = 0
+                is_missing = False
+                source = 'WFH Request'
+                remarks = 'Work from home (approved)'
+                present_count += 1
+
             else:
                 status_val = 'Absent' if curr_date <= today else 'Upcoming'
                 first_in = ''
@@ -955,7 +1042,23 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 if curr_date <= today:
                     absent_count += 1
 
+            day_leave_name = l_name or (rec.remarks.replace('Approved Leave: ', '').split(' (')[0] if rec and 'Leave' in (rec.status or '') and rec.remarks else '')
+            kind = _leave_kind(day_leave_name, unpaid_kw)
+            early_mins = (rec.early_checkout_minutes or 0) if rec else 0
+            is_late_day = bool(rec) and (rec.status == 'Late' or (rec.late_minutes or 0) > 0)
+            is_wfh_day = curr_date in wfh_days
+            if is_late_day: late_in_count += 1
+            if early_mins > 0: early_out_count += 1
+            if is_wfh_day: wfh_count += 1
+            if kind == 'PL/SL/CL': pl_count += 1
+            if kind == 'LWP': lwp_count += 1
             days.append({
+                'isLate': is_late_day,
+                'earlyCheckoutMinutes': early_mins,
+                'isEarlyOut': early_mins > 0,
+                'isWfh': is_wfh_day,
+                'leaveKind': kind,
+                'leaveName': day_leave_name,
                 'date': curr_date.isoformat(),
                 'dateFormatted': curr_date.strftime('%d/%m/%Y'),
                 'dayName': day_name,
@@ -1031,11 +1134,30 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 'totalOvertimeHours': round(total_overtime_hours, 2),
                 'missingInPunches': missing_in_count,
                 'missingOutPunches': missing_out_count,
+                'lateInDays': late_in_count,
+                'earlyOutDays': early_out_count,
+                'wfhDays': wfh_count,
+                'plSlClDays': pl_count,
+                'lwpDays': lwp_count,
             },
             'days': days,
             'attendanceRecords': AttendanceRecordSerializer(records, many=True).data,
             'punchLogs': PunchLogSerializer(punch_logs[:100], many=True).data,
         })
+
+
+def _unpaid_keywords():
+    from .models import PayrollSettings
+    kw = PayrollSettings.load().unpaid_leave_keywords or ''
+    return [k.strip().lower() for k in kw.split(',') if k.strip()]
+
+
+def _leave_kind(leave_name, unpaid_kw):
+    """'LWP' for unpaid leave, 'PL/SL/CL' for every paid leave, '' when there is no leave."""
+    if not leave_name:
+        return ''
+    low = leave_name.lower()
+    return 'LWP' if any(k in low for k in unpaid_kw) else 'PL/SL/CL'
 
 
 class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -1966,6 +2088,53 @@ class PunchLogViewSet(viewsets.ModelViewSet):
         return Response(PunchLogSerializer(logs, many=True).data)
 
 
+
+_AUTO_SYNC = {'lock': None, 'last_start': 0.0, 'last_result': None, 'running': False}
+
+
+def run_auto_punch_sync(min_gap_seconds=60):
+    """Pull today's punches from the machine in the background at most once per min_gap_seconds.
+    Safe to call on every screen refresh. Returns what the caller may show: whether a pull started and the last result."""
+    import threading, time as _time
+    if _AUTO_SYNC['lock'] is None:
+        _AUTO_SYNC['lock'] = threading.Lock()
+    with _AUTO_SYNC['lock']:
+        now = _time.time()
+        if _AUTO_SYNC['running'] or now - _AUTO_SYNC['last_start'] < min_gap_seconds:
+            return {'started': False, 'running': _AUTO_SYNC['running'], 'lastResult': _AUTO_SYNC['last_result']}
+        _AUTO_SYNC['running'] = True
+        _AUTO_SYNC['last_start'] = now
+
+    def work():
+        from django.db import connection
+        try:
+            config = PunchMachineConfig.objects.filter(is_active=True).first()
+            if not config:
+                _AUTO_SYNC['last_result'] = {'success': False, 'error': 'No active punch machine configured'}
+                return
+            today = date.today().strftime('%d/%m/%Y')
+            res = PunchMachineSyncView()._sync_date_range(config, today, today, allow_simulation=False)
+            _AUTO_SYNC['last_result'] = {k: res.get(k) for k in ('success', 'error', 'message', 'records_fetched', 'saved_count') if isinstance(res, dict)}
+        except Exception as e:
+            logger.error(f'Auto punch sync failed: {e}')
+            _AUTO_SYNC['last_result'] = {'success': False, 'error': str(e)}
+        finally:
+            _AUTO_SYNC['running'] = False
+            connection.close()
+
+    threading.Thread(target=work, daemon=True).start()
+    return {'started': True, 'running': True, 'lastResult': _AUTO_SYNC['last_result']}
+
+
+class PunchMachineAutoSyncView(APIView):
+    """POST /api/hr/punch-machine/auto-sync/ - called by the attendance screen every minute; any logged-in user."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        return Response(run_auto_punch_sync())
+
+    get = post
+
 class PunchMachineSyncView(APIView):
     """
     Sync attendance data from eTimeOffice punching machine.
@@ -2327,7 +2496,7 @@ class PunchMachineSyncView(APIView):
             'sync_time': config.last_sync_time.isoformat() if config.last_sync_time else None,
         }
 
-    def _sync_date_range(self, config, from_date, to_date, dry_run=False, mode='date_range'):
+    def _sync_date_range(self, config, from_date, to_date, dry_run=False, mode='date_range', allow_simulation=True):
         # Normalize date formats: API expects dd/MM/yyyy
         f_date = from_date.replace('-', '/') if '-' in from_date else from_date
         t_date = to_date.replace('-', '/') if '-' in to_date else to_date
@@ -2343,6 +2512,9 @@ class PunchMachineSyncView(APIView):
         try:
             data = _fetch_machine_json(url, params=params, headers=headers, timeout=30)
         except Exception as e:
+            if not allow_simulation:
+                # automatic sync must never invent punches when the machine cannot be reached
+                return {'success': False, 'error': f'Machine not reachable: {e}'}
             logger.warning(f"Date range sync fetch error: {e}. Falling back to simulation.")
             return self._simulate_sync(config, from_date, to_date, dry_run=dry_run)
 
