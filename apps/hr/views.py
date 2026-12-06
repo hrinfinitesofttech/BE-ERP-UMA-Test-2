@@ -1829,6 +1829,7 @@ class EmployeeDashboardView(APIView):
             'month': today.strftime('%B %Y'),
             'presentDays': present_count,
             'lateDays': late_count,
+            'absentDays': month_records.filter(status='Absent').count(),
             'totalHours': round(total_month_hours, 2),
             'attendanceRate': round((present_count / max(1, today.day)) * 100, 1)
         }
