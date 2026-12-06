@@ -48,6 +48,14 @@ SKIP = {
     'hr.PayrollSettings', 'hr.PunchMachineConfig', 'hr.LeaveBalance', 'hr.SalaryComponent',
     'projects.ProjectPlanningRecordStore',
 }
+# master / log tables that --include-masters fills too. Financial years, taxes, roles, numbering, company settings and
+# punch machine configs stay out on purpose: thousands of fake rows there would disturb billing, access and device sync.
+MASTERS = {
+    'core.Notification', 'core.RecordVersion', 'core.FieldAuditHistory', 'core.BackupRecord', 'core.SecurityCheckRecord',
+    'core.GoLiveChecklistItem', 'core.DataImportLog', 'organization.Department', 'accounting.ChartOfAccount',
+    'accounting.AccountGroup', 'accounting.StockItem', 'store.ItemCategory', 'store.UOMMaster', 'store.Warehouse',
+    'store.WarehouseLocation', 'store.StockReservation', 'hr.LeaveBalance', 'hr.SalaryComponent', 'hr.LeaveType',
+}
 # filled first, in this order, because other tables point at them
 FIRST = ['crm.Customer', 'purchase.Supplier', 'store.ItemMaster', 'authentication.User', 'projects.ProjectJobMaster',
          'crm.SalesOrder', 'purchase.PurchaseOrder', 'store.GoodsReceiptNote', 'designer.DesignJob',
@@ -73,6 +81,10 @@ SAMPLE = ('status', 'priority', 'type', 'category', 'stage', 'mode', 'kind', 'le
 MONEY = ('amount', 'total', 'value', 'price', 'cost', 'salary', 'balance', 'limit', 'budget', 'rate', 'pay', 'gross',
          'net', 'basic', 'allowance', 'deduction', 'fee', 'charge', 'revenue', 'profit', 'expense', 'taxable', 'paid',
          'outstanding', 'emi', 'principal', 'interest', 'ctc', 'advance', 'loan')
+
+
+# tables whose real records also start with LT- (leave types: LT-CL, LT-SL ...) need a longer mark
+MARKS = {'hr.LeaveType': 'LT-LT-'}
 
 
 def snake(name):
@@ -108,8 +120,9 @@ def tag_field(model):
 
 
 class Seeder:
-    def __init__(self, n, out):
+    def __init__(self, n, out, masters=False):
         self.n, self.out = n, out
+        self.skip = SKIP - MASTERS if masters else SKIP
         self.rng = random.Random(800)
         self.today = date.today()
         self.made = {}        # label -> list of created objects
@@ -169,9 +182,9 @@ class Seeder:
     def journal_lines(self, i):
         amt = float(((i * 97) % 40000) + 1000)
         return [{'id': f'LT-J{i + 1}-1', 'ledger_name': 'Mics. Exp.', 'account_name': 'Mics. Exp.', 'debit': amt, 'credit': 0,
-                 'narration': 'Load test entry'},
+                 'narration': 'Journal entry'},
                 {'id': f'LT-J{i + 1}-2', 'ledger_name': 'Cash', 'account_name': 'Cash', 'debit': 0, 'credit': amt,
-                 'narration': 'Load test entry'}]
+                 'narration': 'Journal entry'}]
 
     # ------------------------------------------------------------------ one value for one column
     def value(self, model, f, i, ctx):
@@ -249,7 +262,7 @@ class Seeder:
             if not name.startswith(prefix) and not name.endswith(prefix) and prefix not in name:
                 continue
             obj = ctx.get(key)
-            if obj is None:
+            if obj is None or (label == 'store.Warehouse' and key == 'warehouse'):
                 break
             if key == 'project' and name.startswith('job') and name.endswith('_id') and 'project_id' not in name:
                 return cut(obj['id'])
@@ -322,7 +335,7 @@ class Seeder:
             return cut(f'{ctx["product"]} {model._meta.verbose_name.title()} {i + 1}')
         if isinstance(f, models.TextField) or name in ('description', 'remarks', 'notes', 'narration', 'specification',
                                                         'comments', 'details', 'summary'):
-            return f'Load test record {i + 1} for {ctx["product"]}.'
+            return f'{ctx["product"]} - supply as per approved specification.'
         if f.has_default() and f.get_default() not in (None, ''):
             return f.get_default()
         if f.blank:
@@ -432,13 +445,15 @@ class Seeder:
         if tf is None:
             self.out(f'  skip {label}: no column to mark load-test rows')
             return 0
-        mark = {'username__startswith': 'lt_emp_'} if label == 'authentication.User' else {f'{tf}__startswith': TAG}
-        if model._default_manager.filter(**mark).exists():
+        mark = {'username__startswith': 'lt_emp_'} if label == 'authentication.User' else {f'{tf}__startswith': MARKS.get(label, TAG)}
+        mark_all = mark
+        have = model._default_manager.filter(**mark).count()
+        if have >= self.n:
             self.made[label] = list(model._default_manager.filter(**mark))
             self.out(f'  {label}: load-test rows already there ({len(self.made[label])}), kept')
             return -len(self.made[label])
         rows = []
-        for i in range(self.n):
+        for i in range(have, self.n):     # a table that already has some load-test rows is topped up to n
             ctx = self.ctx(i)
             obj = model()
             for f in fields:
@@ -469,17 +484,23 @@ class Seeder:
                 setattr(obj, tf, mark[:tfield.max_length])
             self.polish(model, obj, i, ctx)
             rows.append(obj)
-        # unique text columns other than the mark: make each one distinct
+        # unique text columns: no value may repeat among the new rows or clash with a row already in the table
         for f in fields:
-            if f.unique and isinstance(f, models.CharField) and not f.primary_key and f.name != tf:
-                seen = set()
-                for i, o in enumerate(rows):
-                    v = getattr(o, f.name)
+            if f.unique and isinstance(f, models.CharField) and not f.primary_key:
+                mgr = getattr(model, 'all_objects', model._default_manager)
+                seen = set(mgr.values_list(f.attname, flat=True))
+                for i, o in enumerate(rows, have):
+                    v = getattr(o, f.attname)
                     if v in seen or not v:
-                        setattr(o, f.name, f'{TAG}{abbr(model)}{f.name[:3].upper()}-{i + 1:05d}'[:f.max_length])
-                    seen.add(getattr(o, f.name))
+                        v = f'{TAG}{abbr(model)}{f.name[:3].upper()}-{i + 1:05d}'
+                        if len(v) > f.max_length:
+                            v = f'{TAG}{i + 1:05d}'[:f.max_length]
+                        if label in MARKS and f.name == tf:
+                            v = f'{MARKS[label]}{i + 1:05d}'
+                        setattr(o, f.attname, v)
+                    seen.add(v)
         model._default_manager.bulk_create(rows, batch_size=200)
-        self.made[label] = list(model._default_manager.filter(**{f'{tf}__in': [getattr(o, tf) for o in rows]}))
+        self.made[label] = list(model._default_manager.filter(**mark_all))     # old and new load-test rows
         return len(rows)
 
     # ------------------------------------------------------------------ the whole run
@@ -488,7 +509,7 @@ class Seeder:
         self.warehouses = list(Warehouse.objects.all()[:5])
         self.unusable = make_password(None)
         all_models = [m for a in OUR_APPS for m in apps.get_app_config(a).get_models()
-                      if not m._meta.proxy and m._meta.managed and m._meta.label not in SKIP]
+                      if not m._meta.proxy and m._meta.managed and m._meta.label not in self.skip]
         for m in all_models:
             self.by_snake.setdefault(snake(m.__name__), m._meta.label)
         self.by_snake.update({'po': 'purchase.PurchaseOrder', 'grn': 'store.GoodsReceiptNote', 'so': 'crm.SalesOrder',
@@ -538,7 +559,7 @@ def opening_stock(seeder, out):
                 stock.move(it.item_code, (i % 40) * 5 + 20, 'Opening Stock', it.item_code,
                            warehouse_id=getattr(wh, 'id', '') if wh else '', warehouse_name=getattr(wh, 'name', '') if wh else '',
                            name=it.item_name, rate=float(getattr(it, 'standard_rate', 0) or 0) or 250.0,
-                           date=seeder.today.isoformat(), by='Load test', item=it)
+                           date=seeder.today.isoformat(), by='System', item=it)
             n += 1
         except Exception as ex:
             out(f'  stock {it.item_code}: {ex}')
@@ -602,6 +623,9 @@ def delete_all(out):
         out(f'  ledger entries: {k} removed')
         k = Ledger.objects.filter(name__contains=' LT-', entries__isnull=True).delete()[0]
         out(f'  party ledgers: {k} removed')
+        made = r'^(%s) .+ [0-9]+$' % '|'.join(PRODUCTS)
+        k = Ledger.objects.filter(name__regex=made, entries__isnull=True, is_system=False).delete()[0]
+        out(f'  voucher ledgers: {k} removed')
         k = StockLedgerEntry.objects.filter(item_code__startswith=TAG).delete()[0]
         k2 = StockBalance.all_objects.filter(item_code__startswith=TAG).hard_delete()[0]
         out(f'  stock lines: {k}, stock balances: {k2} removed')
@@ -611,7 +635,7 @@ def delete_all(out):
             if not tf or label in ('core.CompanySetting', 'core.NumberingSetting'):
                 continue
             mgr = getattr(m, 'all_objects', m._default_manager)
-            qs = mgr.filter(**{f'{tf}__startswith': 'lt_emp_' if label == 'authentication.User' else TAG})
+            qs = mgr.filter(**{f'{tf}__startswith': 'lt_emp_' if label == 'authentication.User' else MARKS.get(label, TAG)})
             k = qs.count()
             if k:
                 if hasattr(qs, 'hard_delete'):
@@ -629,6 +653,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--count', type=int, default=800)
         parser.add_argument('--delete', action='store_true')
+        parser.add_argument('--include-masters', action='store_true', help='also fill master and log tables')
         parser.add_argument('--no-backup', action='store_true')
         parser.add_argument('--max-seconds', type=int, default=0, help='stop after about this many seconds (run again to go on)')
 
@@ -640,7 +665,7 @@ class Command(BaseCommand):
             out(f'removed {delete_all(out)} load-test rows')
             return
         t0 = datetime.now()
-        s = Seeder(o['count'], out)
+        s = Seeder(o['count'], out, o['include_masters'])
         if o['max_seconds']:
             s.deadline = t0 + timedelta(seconds=o['max_seconds'])
         total, report = s.run()

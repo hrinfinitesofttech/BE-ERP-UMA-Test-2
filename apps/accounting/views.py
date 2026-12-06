@@ -54,6 +54,17 @@ class CostCenterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     filterset_fields = ['status']
 
 
+def payment_amount_error(invoice, amount):
+    """Why this amount cannot be paid against the invoice, or '' when it can.
+    One rupee of slack covers the round-off between a bill and what is paid."""
+    if amount <= 0:
+        return 'Payment amount must be more than zero.'
+    balance = max(0.0, float(invoice.grand_total or 0) - float(invoice.paid_amount or 0))
+    if amount > balance + 1:
+        return f'Payment of {amount:,.2f} is more than the balance of {balance:,.2f} on {invoice.invoice_number}.'
+    return ''
+
+
 class SalesInvoiceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = SalesInvoice.objects.all().order_by('-created_at', '-id')
     serializer_class = SalesInvoiceSerializer
@@ -113,8 +124,14 @@ class SalesInvoiceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         mode = request.data.get('payment_mode') or request.data.get('paymentMode') or 'Bank Transfer'
         ref = request.data.get('reference_number') or request.data.get('referenceNumber') or f"PAY-{timezone.now().strftime('%Y%m%d%H%M')}"
         
+        error = payment_amount_error(inv, amount_paid)
+        if error:
+            return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
         inv.paid_amount = float(inv.paid_amount or 0.0) + amount_paid
         inv.outstanding_amount = max(0.0, float(inv.grand_total) - inv.paid_amount)
+        if inv.outstanding_amount < 0.01:
+            inv.outstanding_amount = 0.0
         if inv.outstanding_amount == 0.0:
             inv.payment_status = 'Paid'
             inv.status = 'Paid'
@@ -167,8 +184,14 @@ class PurchaseInvoiceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         mode = request.data.get('payment_mode') or request.data.get('paymentMode') or 'Bank Transfer'
         ref = request.data.get('reference_number') or request.data.get('referenceNumber') or f"PAY-{timezone.now().strftime('%Y%m%d%H%M')}"
         
+        error = payment_amount_error(inv, amount_paid)
+        if error:
+            return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
         inv.paid_amount = float(inv.paid_amount or 0.0) + amount_paid
         inv.outstanding_amount = max(0.0, float(inv.grand_total) - inv.paid_amount)
+        if inv.outstanding_amount < 0.01:
+            inv.outstanding_amount = 0.0
         if inv.outstanding_amount == 0.0:
             inv.payment_status = 'Paid'
             inv.status = 'Paid'

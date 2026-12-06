@@ -297,6 +297,21 @@ class JournalEntrySerializer(serializers.ModelSerializer):
         model = JournalEntry
         fields = '__all__'
 
+    def validate(self, attrs):
+        # A voucher whose two sides differ would unbalance every report.
+        lines = attrs.get('lines')
+        if lines:
+            def total(side):
+                return sum(float(line.get(side) or line.get(f'{side}_amount') or 0) for line in lines if isinstance(line, dict))
+            debit, credit = total('debit'), total('credit')
+        elif 'total_debit' in attrs or 'total_credit' in attrs:
+            debit, credit = float(attrs.get('total_debit') or 0), float(attrs.get('total_credit') or 0)
+        else:
+            return attrs
+        if abs(debit - credit) > 0.01:
+            raise serializers.ValidationError({'lines': f'Debit ({debit:,.2f}) and credit ({credit:,.2f}) must be equal.'})
+        return attrs
+
 
 class JobCostingSummarySerializer(serializers.ModelSerializer):
     class Meta:

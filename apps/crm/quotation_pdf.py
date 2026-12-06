@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import re
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -13,9 +14,44 @@ from reportlab.platypus import (
     TableStyle,
     KeepTogether,
     HRFlowable,
+    Flowable,
+    Image,
 )
+from reportlab.lib.utils import ImageReader
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_LEFT, TA_RIGHT, TA_CENTER, TA_JUSTIFY
+
+
+LOGO_PATH = os.path.join(os.path.dirname(__file__), '..', '..', 'static', 'uma-logo.png')
+
+
+def logo_flowable(width):
+    """The colour company logo, or an empty cell if the file cannot be read."""
+    try:
+        img_w, img_h = ImageReader(LOGO_PATH).getSize()
+        return Image(LOGO_PATH, width=width, height=width * img_h / img_w, mask='auto')
+    except Exception:
+        return ''
+
+
+class BottomAnchored(Flowable):
+    """Places a block at the very bottom of the page, moving to a new page if it does not fit."""
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+
+    def wrap(self, avail_width, avail_height):
+        block_width, block_height = self.block.wrap(avail_width, avail_height)
+        self.offset_x = (avail_width - block_width) / 2
+        self.width = avail_width
+        self.height = avail_height - 0.01 if block_height <= avail_height else block_height
+        return self.width, self.height
+
+    def split(self, avail_width, avail_height):
+        return []
+
+    def draw(self):
+        self.block.drawOn(self.canv, self.offset_x, 0)
 
 
 class NumberedCanvas(canvas.Canvas):
@@ -123,7 +159,7 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     terms_and_conditions = active_rev.get('termsAndConditions') or ''
 
     # Extract items
-    items = getattr(quotation, 'items', None) or active_rev.get('items') or payload.get('items') or []
+    items = active_rev.get('items') or getattr(quotation, 'items', None) or payload.get('items') or []
     if isinstance(items, str):
         try:
             items = json.loads(items)
@@ -164,29 +200,19 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     if grand_total == 0:
         grand_total = subtotal + tax_amount
 
-    # Document setup (A4 with 14mm margins)
+    # A4 with 14mm side margins
     buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=14 * mm,
-        bottomMargin=20 * mm,
-        title=f"Quotation_{quotation_number}_{cur_rev_num}",
-        author="UMA TECHNO FAB PVT. LTD."
-    )
 
     printable_width = A4[0] - 28 * mm  # ~182mm = 515.9 pt
 
     # Design styles
     base_styles = getSampleStyleSheet()
 
-    c_primary = colors.HexColor('#75401F')   # CRM Bronze / Uma Brand
+    c_primary = colors.HexColor('#174373')   # Logo navy
     c_dark = colors.HexColor('#1F2937')      # Text primary
-    c_muted = colors.HexColor('#70665F')     # Muted text
-    c_bg_card = colors.HexColor('#FAF7F2')   # Light warm card bg
-    c_border = colors.HexColor('#EBE3DB')    # Crisp border
+    c_muted = colors.HexColor('#5B6478')     # Muted text
+    c_bg_card = colors.HexColor('#F4F6FA')   # Light card bg
+    c_border = colors.HexColor('#D8DDEA')    # Crisp border
     c_green = colors.HexColor('#047857')     # Emerald green total
 
     styles = {
@@ -218,7 +244,7 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             'DocBadge',
             parent=base_styles['Normal'],
             fontName='Helvetica-Bold',
-            fontSize=11,
+            fontSize=10,
             leading=13,
             textColor=c_primary,
             alignment=TA_RIGHT,
@@ -405,6 +431,8 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         ),
     }
 
+    c_accent = colors.HexColor('#E97C39')   # Logo orange
+
     story = []
 
     # -------------------------------------------------------------
@@ -430,21 +458,37 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     ]
 
     header_table = Table(
-        [[left_letterhead, right_meta]],
-        colWidths=[printable_width * 0.62, printable_width * 0.38]
+        [[logo_flowable(29 * mm), left_letterhead, right_meta]],
+        colWidths=[33 * mm, printable_width - 87 * mm, 54 * mm]
     )
     header_table.setStyle(TableStyle([
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
         ('RIGHTPADDING', (0, 0), (-1, -1), 0),
         ('TOPPADDING', (0, 0), (-1, -1), 0),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
     ]))
-    story.append(header_table)
-    story.append(Spacer(1, 3 * mm))
+    header_height = header_table.wrap(printable_width, A4[1])[1]
 
-    # Divider bar
-    story.append(HRFlowable(width="100%", thickness=1.5, color=c_primary, spaceBefore=0, spaceAfter=3 * mm))
+    def draw_letterhead(canv, _doc):
+        top = A4[1] - 10 * mm
+        header_table.drawOn(canv, 14 * mm, top - header_height)
+        canv.saveState()
+        canv.setStrokeColor(c_accent)
+        canv.setLineWidth(1.8)
+        canv.line(14 * mm, top - header_height - 2.5 * mm, A4[0] - 14 * mm, top - header_height - 2.5 * mm)
+        canv.restoreState()
+
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=10 * mm + header_height + 5 * mm,
+        bottomMargin=17 * mm,
+        title=f"Quotation_{quotation_number}_{cur_rev_num}",
+        author="UMA TECHNO FAB PVT. LTD."
+    )
 
     # -------------------------------------------------------------
     # 2. CLIENT & QUOTATION DETAILS CARD
@@ -579,9 +623,9 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     table_data.append([
         '',
         '',
-        '',
-        '',
         Paragraph("Taxable Subtotal:", styles['TotalLabel']),
+        '',
+        '',
         Paragraph(format_inr(subtotal), styles['TotalValue']),
     ])
 
@@ -589,9 +633,9 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     table_data.append([
         '',
         '',
-        '',
-        '',
         Paragraph("Applicable GST:", styles['TotalLabel']),
+        '',
+        '',
         Paragraph(format_inr(tax_amount), styles['TotalValue']),
     ])
 
@@ -599,9 +643,9 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     table_data.append([
         '',
         '',
-        '',
-        '',
         Paragraph("Grand Total (INR):", styles['GrandTotalLabel']),
+        '',
+        '',
         Paragraph(format_inr(grand_total), styles['GrandTotalValue']),
     ])
 
@@ -621,7 +665,7 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     # Alternate row background for items
     for r_idx in range(1, num_item_rows + 1):
         if r_idx % 2 == 0:
-            t_style.append(('BACKGROUND', (0, r_idx), (-1, r_idx), colors.HexColor('#FCFAF7')))
+            t_style.append(('BACKGROUND', (0, r_idx), (-1, r_idx), colors.HexColor('#FAFBFD')))
 
     # Span bottom total labels
     subtotal_row = num_item_rows + 1
@@ -629,14 +673,17 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     grand_row = num_item_rows + 3
 
     t_style.extend([
-        ('SPAN', (0, subtotal_row), (3, subtotal_row)),
-        ('LINEABOVE', (4, subtotal_row), (5, subtotal_row), 0.75, c_border),
-        ('SPAN', (0, gst_row), (3, gst_row)),
-        ('SPAN', (0, grand_row), (3, grand_row)),
-        ('BACKGROUND', (4, grand_row), (5, grand_row), colors.HexColor('#FAF0E6')),
-        ('BOX', (4, grand_row), (5, grand_row), 1, c_primary),
-        ('TOPPADDING', (4, grand_row), (5, grand_row), 6),
-        ('BOTTOMPADDING', (4, grand_row), (5, grand_row), 6),
+        ('SPAN', (0, subtotal_row), (1, subtotal_row)),
+        ('SPAN', (2, subtotal_row), (4, subtotal_row)),
+        ('LINEABOVE', (2, subtotal_row), (5, subtotal_row), 0.75, c_border),
+        ('SPAN', (0, gst_row), (1, gst_row)),
+        ('SPAN', (2, gst_row), (4, gst_row)),
+        ('SPAN', (0, grand_row), (1, grand_row)),
+        ('SPAN', (2, grand_row), (4, grand_row)),
+        ('BACKGROUND', (2, grand_row), (5, grand_row), colors.HexColor('#FDF1E8')),
+        ('BOX', (2, grand_row), (5, grand_row), 1, c_primary),
+        ('TOPPADDING', (2, grand_row), (5, grand_row), 6),
+        ('BOTTOMPADDING', (2, grand_row), (5, grand_row), 6),
     ])
 
     items_table.setStyle(TableStyle(t_style))
@@ -655,77 +702,27 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             "Warranty: 12 months from the date of commissioning or 18 months from delivery against manufacturing defects."
         )
 
-    tc_lines = [line.strip().lstrip('0123456789.•- ').strip() for line in str(terms_and_conditions).split('\n') if line.strip()]
+    tc_lines = [
+        re.sub(r'^\s*(?:\d+[.)]\s+|[•\-*]\s*)', '', line).strip()
+        for line in str(terms_and_conditions).split('\n') if line.strip()
+    ]
+    footer_block = []
     if tc_lines:
-        tc_flowables = [
-            Paragraph("TERMS & CONDITIONS", styles['SectionHeading']),
-            Spacer(1, 1.5 * mm),
-        ]
-        formatted_tc = "<br/>".join(f"{i+1}. {ln}" for i, ln in enumerate(tc_lines))
         tc_table = Table(
-            [[Paragraph(formatted_tc, styles['TableCell'])]],
+            [[Paragraph(f"{i+1}. {ln}", styles['TableCell'])] for i, ln in enumerate(tc_lines)],
             colWidths=[printable_width]
         )
         tc_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FAF7F2')),
+            ('BACKGROUND', (0, 0), (-1, -1), c_bg_card),
             ('BOX', (0, 0), (-1, -1), 0.6, c_border),
             ('LEFTPADDING', (0, 0), (-1, -1), 7),
             ('RIGHTPADDING', (0, 0), (-1, -1), 7),
-            ('TOPPADDING', (0, 0), (-1, -1), 5),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+            ('TOPPADDING', (0, 0), (-1, -1), 1.5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 1.5),
         ]))
-        tc_flowables.append(tc_table)
-        story.append(KeepTogether(tc_flowables))
-        story.append(Spacer(1, 4 * mm))
+        footer_block += [Paragraph("TERMS & CONDITIONS", styles['SectionHeading']), Spacer(1, 1.5 * mm), tc_table, Spacer(1, 3 * mm)]
 
-    # -------------------------------------------------------------
-    # 5. SIGNATURE & AUTHORIZATION BLOCK
-    # -------------------------------------------------------------
-    sig_left = [
-        Paragraph("<b>Customer Acceptance & Confirmation:</b>", styles['TermLabel']),
-        Spacer(1, 1 * mm),
-        Paragraph("We hereby accept this commercial proposal and authorize commencement of engineering and fabrication as per the terms specified herein.", styles['CardBodyMuted']),
-        Spacer(1, 8 * mm),
-        Paragraph("Authorized Signatory & Seal / Date", styles['CardBodyMuted']),
-    ]
-
-    sig_right = [
-        Paragraph("<b>For UMA TECHNO FAB PVT. LTD.</b>", ParagraphStyle(
-            'SigTitle',
-            parent=styles['CardBody'],
-            fontName='Helvetica-Bold',
-            alignment=TA_RIGHT,
-            textColor=c_primary,
-        )),
-        Spacer(1, 10 * mm),
-        Paragraph("<b>Authorized Signatory</b>", ParagraphStyle(
-            'SigBottom',
-            parent=styles['CardBody'],
-            fontName='Helvetica-Bold',
-            alignment=TA_RIGHT,
-        )),
-        Paragraph("Commercial & Engineering Division", ParagraphStyle(
-            'SigDept',
-            parent=styles['CardBodyMuted'],
-            alignment=TA_RIGHT,
-        )),
-    ]
-
-    sig_table = Table(
-        [[sig_left, sig_right]],
-        colWidths=[printable_width * 0.52, printable_width * 0.48]
-    )
-    sig_table.setStyle(TableStyle([
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 6),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
-        ('TOPPADDING', (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-    ]))
-
-    story.append(KeepTogether([
-        sig_table,
-        Spacer(1, 3 * mm),
+    footer_block += [
         Paragraph(
             "This is an official computer-generated quotation proposal issued by UMA ERP on behalf of UMA TECHNO FAB PVT. LTD.",
             ParagraphStyle(
@@ -737,9 +734,21 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
                 textColor=c_muted,
                 alignment=TA_CENTER,
             )
-        )
+        ),
+    ]
+
+    footer_table = Table([[item] for item in footer_block], colWidths=[printable_width])
+    footer_table.setStyle(TableStyle([
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
     ]))
+    if footer_table.wrap(printable_width, A4[1])[1] <= doc.height - 12:
+        story.append(BottomAnchored(footer_table))
+    else:
+        story.extend(footer_block)  # terms longer than a page: let them flow across pages
 
     # Build the PDF using NumberedCanvas
-    doc.build(story, canvasmaker=NumberedCanvas)
+    doc.build(story, onFirstPage=draw_letterhead, onLaterPages=draw_letterhead, canvasmaker=NumberedCanvas)
     return buffer.getvalue()

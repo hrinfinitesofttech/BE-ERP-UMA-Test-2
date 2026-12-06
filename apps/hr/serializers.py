@@ -10,6 +10,29 @@ from .models import (
 )
 
 
+class UniqueTogetherCheckMixin:
+    """These serializers declare each column twice (camelCase and snake_case), which makes REST framework's own
+    unique-together validator crash with a server error on every save. The same rule is checked here instead."""
+
+    def get_unique_together_validators(self):
+        return []
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        model = self.Meta.model
+        for names in model._meta.unique_together:
+            values = {n: attrs[n] if n in attrs else getattr(self.instance, n, None) for n in names}
+            if any(v is None or v == '' for v in values.values()):
+                continue
+            clash = model._default_manager.filter(**values)
+            if self.instance is not None:
+                clash = clash.exclude(pk=self.instance.pk)
+            if clash.exists():
+                what = ', '.join(f"{n.replace('_', ' ')} {v}" for n, v in values.items())
+                raise serializers.ValidationError({'non_field_errors': [f"A record already exists for {what}."]})
+        return attrs
+
+
 class DesignationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Designation
@@ -77,7 +100,7 @@ class ShiftMasterSerializer(serializers.ModelSerializer):
         return data
 
 
-class AttendanceRecordSerializer(serializers.ModelSerializer):
+class AttendanceRecordSerializer(UniqueTogetherCheckMixin, serializers.ModelSerializer):
     employeeId = serializers.CharField(source='employee_id', required=False)
     employeeName = serializers.CharField(source='employee_name', required=False)
     shiftName = serializers.CharField(source='shift_name', required=False, allow_blank=True)
@@ -151,7 +174,7 @@ class LeaveTypeSerializer(serializers.ModelSerializer):
         return ret
 
 
-class LeaveBalanceSerializer(serializers.ModelSerializer):
+class LeaveBalanceSerializer(UniqueTogetherCheckMixin, serializers.ModelSerializer):
     employeeId = serializers.CharField(source='employee_id', required=False)
     employeeName = serializers.CharField(source='employee_name', required=False)
     leaveTypeId = serializers.CharField(source='leave_type_id', required=False)
@@ -672,7 +695,7 @@ class PunchMachineConfigSerializer(serializers.ModelSerializer):
         return ret
 
 
-class PunchLogSerializer(serializers.ModelSerializer):
+class PunchLogSerializer(UniqueTogetherCheckMixin, serializers.ModelSerializer):
     empCode = serializers.CharField(source='emp_code', required=False)
     empName = serializers.CharField(source='emp_name', required=False, allow_blank=True)
     punchDatetime = serializers.DateTimeField(source='punch_datetime', required=False)

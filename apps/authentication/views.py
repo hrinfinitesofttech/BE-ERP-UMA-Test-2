@@ -20,6 +20,34 @@ from apps.core.rbac_permissions import (
 )
 
 
+# The screen decides what a person may open from these (a role name of "Super Admin" or a designation with
+# "manager" in it counts), so nobody except a Super Admin may set them on their own account.
+SELF_IDENTITY_FIELDS = (
+    'role', 'role_name', 'roleName', 'role_id', 'roleId', 'role_profile', 'roleProfile', 'designation',
+    'is_family_member', 'isFamilyMember', 'is_superuser', 'isSuperuser', 'is_staff', 'isStaff',
+    'department', 'department_id', 'departmentId', 'department_name', 'departmentName',
+)
+
+
+def guard_account_changes(actor, data, target=None):
+    """The incoming employee data with everything the actor has no authority to change removed or refused."""
+    if is_super_admin(actor):
+        return data
+    data = data.copy() if hasattr(data, 'copy') else dict(data)
+    for field in ('is_superuser', 'isSuperuser', 'is_staff', 'isStaff'):
+        data.pop(field, None)
+    for field in ('role', 'role_name', 'roleName'):
+        if 'super admin' in str(data.get(field) or '').lower():
+            raise PermissionDenied("Only a Super Admin can give the Super Admin role.")
+    role_id = data.get('role_id') or data.get('roleId')
+    if role_id and Role.objects.filter(id=role_id, name__icontains='super admin').exists():
+        raise PermissionDenied("Only a Super Admin can give the Super Admin role.")
+    if target is not None and str(target.id) == str(actor.id):
+        for field in SELF_IDENTITY_FIELDS:
+            data.pop(field, None)
+    return data
+
+
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
@@ -172,7 +200,8 @@ class CurrentUserView(APIView):
                 if field in request.data:
                     raise PermissionDenied(f"You are not authorized to modify '{field}' on your own profile.")
 
-        serializer = UserSerializer(request.user, data=request.data, partial=True)
+        data = guard_account_changes(request.user, request.data, request.user)
+        serializer = UserSerializer(request.user, data=data, partial=True)
         if serializer.is_valid():
             serializer.save()
             data = serializer.data
@@ -334,7 +363,8 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         self._validate_foreign_keys(request.data)
 
         # Auto-seed new employee with department defaults if department provided
-        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        data = guard_account_changes(request.user, request.data)
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
         dept_id = data.get('department_id') or data.get('departmentId')
         if dept_id:
             dept = Department.objects.filter(Q(id=dept_id) | Q(code__iexact=dept_id)).first()
@@ -399,9 +429,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         if req_scope == 'all' and not is_super_admin(request.user) and getattr(request.user, 'data_scope', '') != 'all':
             raise PermissionDenied("Admins cannot grant 'all' data scope beyond their own authority.")
 
-        self._validate_foreign_keys(request.data)
+        incoming = guard_account_changes(request.user, request.data, target)
+        self._validate_foreign_keys(incoming)
 
-        serializer = self.get_serializer(target, data=request.data, partial=partial)
+        serializer = self.get_serializer(target, data=incoming, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
         return Response(serializer.data)
