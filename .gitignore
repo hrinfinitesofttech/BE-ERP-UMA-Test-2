@@ -28,3 +28,6 @@ db.sqlite3-journal
 *.swp
 .django_secret_key
 .data_version
+
+tools/punch_agent.ini
+tools/punch_agent.log

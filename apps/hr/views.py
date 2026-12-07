@@ -1480,9 +1480,9 @@ class MissedPunchRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             }
         )
         if mp.missing_punch_type in ['Check-In', 'check_in', 'In']:
-            att.check_in = mp.requested_time
+            att.check_in = att.first_in = mp.requested_time
         else:
-            att.check_out = mp.requested_time
+            att.check_out = att.last_out = mp.requested_time
 
         if att.check_in and att.check_out:
             try:
@@ -1553,9 +1553,11 @@ class AttendanceRegularizationViewSet(SoftDeleteViewSetMixin, viewsets.ModelView
             }
         )
         if reg.corrected_check_in:
-            att.check_in = reg.corrected_check_in
+            att.check_in = att.first_in = reg.corrected_check_in
         if reg.corrected_check_out:
-            att.check_out = reg.corrected_check_out
+            att.check_out = att.last_out = reg.corrected_check_out
+        att.is_manually_approved = True
+        att.is_missing_punch = False
         att.status = reg.requested_status or 'Present'
         att.remarks = f"Regularized: {reg.regularization_no} - {reg.reason}"
 
@@ -1921,74 +1923,23 @@ class EmployeeDashboardView(APIView):
 
 
 import json
-import urllib.request
-import urllib.parse
-import base64
 import logging
 from datetime import datetime, date, timedelta
-from .models import PunchMachineConfig, PunchLog, BiometricEmployeeMapping, ShiftMaster
+
+from . import punch_sync
+from .models import PunchMachineConfig, PunchLog, BiometricEmployeeMapping
 from .serializers import PunchMachineConfigSerializer, PunchLogSerializer, BiometricEmployeeMappingSerializer
 
 logger = logging.getLogger(__name__)
 
 
-def _fetch_machine_json(url, params=None, headers=None, timeout=30):
-    """Zero-dependency HTTP GET helper using standard library urllib."""
-    if params:
-        query_str = urllib.parse.urlencode(params)
-        sep = '&' if '?' in url else '?'
-        url = f"{url}{sep}{query_str}"
-    req = urllib.request.Request(url)
-    if headers:
-        for k, v in headers.items():
-            req.add_header(k, v)
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw_text = response.read().decode('utf-8')
-        return json.loads(raw_text)
-
-
-def resolve_employee_for_punch(emp_code, card_no=''):
-    """
-    Map machine employee code or card number to an active ERP User.
-    1. Check explicit BiometricEmployeeMapping (machine_emp_code=emp_code, is_active=True).
-    2. Check device_card_no if provided.
-    3. Check direct User match by ID (User.objects.filter(id=emp_code, is_active=True)).
-    4. Check normalized integer match (e.g. '0001' or '1' -> 'EMP-001' or 'EMP-1').
-    5. NEVER guess by fuzzy name. Return None if unmapped.
-    """
-    if not emp_code and not card_no:
-        return None
-
-    clean_code = str(emp_code or '').strip()
-
-    # 1. Explicit mapping by machine code
-    if clean_code:
-        mapping = BiometricEmployeeMapping.objects.filter(machine_emp_code=clean_code, is_active=True).first()
-        if mapping and mapping.employee and mapping.employee.is_active:
-            return mapping.employee
-
-    # 2. Check card number
-    clean_card = str(card_no or '').strip()
-    if clean_card:
-        mapping = BiometricEmployeeMapping.objects.filter(device_card_no=clean_card, is_active=True).first()
-        if mapping and mapping.employee and mapping.employee.is_active:
-            return mapping.employee
-
-    # 3. Direct User match by id or username
-    if clean_code:
-        user = User.objects.filter(id=clean_code, is_active=True).first() or                User.objects.filter(username__iexact=clean_code, is_active=True).first()
-        if user:
-            return user
-
-        # 4. Normalized integer format
-        digits = ''.join(c for c in clean_code if c.isdigit())
-        if digits:
-            num = int(digits)
-            for cand in [f"EMP-{num:03d}", f"EMP-{num:04d}", f"EMP-{num}", f"{num:03d}", str(num)]:
-                cand_user = User.objects.filter(id__iexact=cand, is_active=True).first()
-                if cand_user:
-                    return cand_user
-
+def _machine_date(value):
+    """Accepts yyyy-mm-dd (date inputs) and dd/mm/yyyy."""
+    for fmt in ('%Y-%m-%d', '%d/%m/%Y'):
+        try:
+            return datetime.strptime(str(value), fmt).date()
+        except ValueError:
+            continue
     return None
 
 
@@ -2043,16 +1994,16 @@ class BiometricEmployeeMappingViewSet(viewsets.ModelViewSet):
         resolved_count = 0
 
         for pl in unmapped_logs:
-            emp = resolve_employee_for_punch(pl.emp_code, pl.emp_card_no)
+            emp = punch_sync.resolve_employee(pl.emp_code, pl.emp_card_no)
             if emp:
                 pl.erp_employee = emp
                 pl.is_mapped = True
                 pl.sync_error = ''
+                pl.synced_to_attendance = False
                 pl.save()
                 resolved_count += 1
 
-        sync_view = PunchMachineSyncView()
-        att_processed = sync_view._process_to_attendance()
+        att_processed = punch_sync.rebuild_days_from_logs()
 
         return Response({
             'success': True,
@@ -2093,8 +2044,8 @@ class PunchLogViewSet(viewsets.ModelViewSet):
 _AUTO_SYNC = {'lock': None, 'last_start': 0.0, 'last_result': None, 'running': False}
 
 
-def run_auto_punch_sync(min_gap_seconds=60):
-    """Pull today's punches from the machine in the background at most once per min_gap_seconds.
+def run_auto_punch_sync(min_gap_seconds=30):
+    """Pull new punches from the machine in the background at most once per min_gap_seconds.
     Safe to call on every screen refresh. Returns what the caller may show: whether a pull started and the last result."""
     import threading, time as _time
     if _AUTO_SYNC['lock'] is None:
@@ -2109,13 +2060,12 @@ def run_auto_punch_sync(min_gap_seconds=60):
     def work():
         from django.db import connection
         try:
-            config = PunchMachineConfig.objects.filter(is_active=True).first()
+            config = punch_sync.active_config()
             if not config:
                 _AUTO_SYNC['last_result'] = {'success': False, 'error': 'No active punch machine configured'}
                 return
-            today = date.today().strftime('%d/%m/%Y')
-            res = PunchMachineSyncView()._sync_date_range(config, today, today, allow_simulation=False)
-            _AUTO_SYNC['last_result'] = {k: res.get(k) for k in ('success', 'error', 'message', 'records_fetched', 'saved_count') if isinstance(res, dict)}
+            res = punch_sync.sync(config)
+            _AUTO_SYNC['last_result'] = {k: res.get(k) for k in ('success', 'error', 'message')}
         except Exception as e:
             logger.error(f'Auto punch sync failed: {e}')
             _AUTO_SYNC['last_result'] = {'success': False, 'error': str(e)}
@@ -2128,7 +2078,7 @@ def run_auto_punch_sync(min_gap_seconds=60):
 
 
 class PunchMachineAutoSyncView(APIView):
-    """POST /api/hr/punch-machine/auto-sync/ - called by the attendance screen every minute; any logged-in user."""
+    """POST /api/hr/punch-machine/auto-sync/ - called by the attendance screen every 30 seconds; any logged-in user."""
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
@@ -2138,10 +2088,9 @@ class PunchMachineAutoSyncView(APIView):
 
 class PunchMachineSyncView(APIView):
     """
-    Sync attendance data from eTimeOffice punching machine.
-    POST /api/hr/punch-machine/sync/  - Trigger sync (supports dry_run=true, sync_mode: incremental | date_range | historical_raw)
-    GET /api/hr/punch-machine/sync/   - Get sync status, statistics, device connection
-    GET /api/hr/punch-machine/logs/   - Get punch logs
+    GET  /api/hr/punch-machine/sync/  - connection status and counts
+    POST /api/hr/punch-machine/sync/  - sync_mode incremental | date_range (from_date, to_date), dry_run, clean
+         action = save_credentials | import_machine_employees | push (data fetched by the office computer)
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -2150,26 +2099,25 @@ class PunchMachineSyncView(APIView):
         if not (is_super_admin(user) or is_admin(user)):
             return Response({'error': 'Only admins can view sync status'}, status=status.HTTP_403_FORBIDDEN)
 
-        config = PunchMachineConfig.objects.filter(is_active=True).first()
-        total_active_emps = User.objects.filter(is_active=True).count()
-        mapped_emps = BiometricEmployeeMapping.objects.filter(is_active=True).values_list('employee_id', flat=True).distinct().count()
-
+        total_active = User.objects.filter(is_active=True).count()
+        mapped = BiometricEmployeeMapping.objects.filter(is_active=True).values_list('employee_id', flat=True).distinct().count()
+        data = {
+            'configured': False,
+            'total_logs': PunchLog.objects.count(),
+            'pending_sync': PunchLog.objects.filter(synced_to_attendance=False).count(),
+            'synced': PunchLog.objects.filter(synced_to_attendance=True).count(),
+            'mapped_logs': PunchLog.objects.filter(is_mapped=True).count(),
+            'unmapped_logs': PunchLog.objects.filter(is_mapped=False).count(),
+            'total_active_employees': total_active,
+            'mapped_employees': mapped,
+            'unmapped_employees': max(0, total_active - mapped),
+        }
+        config = punch_sync.active_config()
         if not config:
-            return Response({
-                'configured': False,
-                'message': 'No active punch machine configuration found.',
-                'last_sync_time': None,
-                'last_record_token': None,
-                'total_logs': PunchLog.objects.count(),
-                'pending_sync': PunchLog.objects.filter(synced_to_attendance=False).count(),
-                'mapped_logs': PunchLog.objects.filter(is_mapped=True).count(),
-                'unmapped_logs': PunchLog.objects.filter(is_mapped=False).count(),
-                'total_active_employees': total_active_emps,
-                'mapped_employees': mapped_emps,
-                'unmapped_employees': max(0, total_active_emps - mapped_emps),
-            })
-
-        return Response({
+            data['message'] = 'No active punch machine configuration found.'
+            return Response(data)
+        last = _AUTO_SYNC['last_result'] or {}
+        data.update({
             'configured': True,
             'machine_name': config.machine_name,
             'base_url': config.base_url,
@@ -2177,736 +2125,81 @@ class PunchMachineSyncView(APIView):
             'username': config.username,
             'is_active': config.is_active,
             'last_sync_time': config.last_sync_time,
-            'last_record_token': config.last_record_token,
-            'total_logs': PunchLog.objects.count(),
-            'pending_sync': PunchLog.objects.filter(synced_to_attendance=False).count(),
-            'synced': PunchLog.objects.filter(synced_to_attendance=True).count(),
-            'mapped_logs': PunchLog.objects.filter(is_mapped=True).count(),
-            'unmapped_logs': PunchLog.objects.filter(is_mapped=False).count(),
-            'total_active_employees': total_active_emps,
-            'mapped_employees': mapped_emps,
-            'unmapped_employees': max(0, total_active_emps - mapped_emps),
+            'last_error': '' if last.get('success', True) else last.get('error', ''),
         })
+        return Response(data)
 
     def post(self, request):
         user = request.user
         if not (is_super_admin(user) or is_admin(user)):
             return Response({'error': 'Only admins can trigger sync'}, status=status.HTTP_403_FORBIDDEN)
 
-        config = PunchMachineConfig.objects.filter(is_active=True).first()
+        action_name = request.data.get('action')
+        if action_name == 'save_credentials':
+            return self._save_credentials(request)
+
+        config = punch_sync.active_config()
         if not config:
-            return Response({
-                'success': False,
-                'error': 'No active punch machine configuration found. Please configure the machine first.'
-            }, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'success': False, 'error': 'No active punch machine configuration found. Save the machine credentials first.'},
+                            status=status.HTTP_400_BAD_REQUEST)
 
-        action = request.data.get('action')
-        if action == 'import_machine_employees':
-            result = self._import_machine_employees(config)
-            return Response(result)
-
-        if action == 'save_credentials':
-            corp_id = request.data.get('corporate_id') or request.data.get('corporateId')
-            uname = request.data.get('username')
-            pwd = request.data.get('password')
-            base_url = request.data.get('base_url') or request.data.get('baseUrl')
-            if corp_id: config.corporate_id = corp_id
-            if uname: config.username = uname
-            if pwd: config.password = pwd
-            if base_url: config.base_url = base_url
-            config.save()
-            return Response({
-                'success': True,
-                'message': 'Machine credentials updated successfully!',
-                'corporate_id': config.corporate_id,
-                'username': config.username,
-                'base_url': config.base_url,
-            })
-
-        sync_mode = request.data.get('sync_mode', 'incremental')
-        from_date = request.data.get('from_date')
-        to_date = request.data.get('to_date')
         dry_run = bool(request.data.get('dry_run', False))
-
+        clean = bool(request.data.get('clean', False))
+        mode = request.data.get('sync_mode', 'incremental')
         try:
-            if sync_mode == 'incremental' and config.last_record_token:
-                result = self._sync_incremental(config, dry_run=dry_run)
-            elif sync_mode in ['date_range', 'historical_raw'] and from_date and to_date:
-                result = self._sync_date_range(config, from_date, to_date, dry_run=dry_run, mode=sync_mode)
-            else:
-                today_str = date.today().strftime('%d/%m/%Y')
-                result = self._sync_date_range(config, today_str, today_str, dry_run=dry_run)
-
-            return Response(result)
-
+            if action_name == 'push':
+                return self._push(request, config)
+            if action_name == 'import_machine_employees':
+                today = timezone.localdate()
+                result = punch_sync.sync(config, today - timedelta(days=45), today, mode='import')
+                result['total_imported'] = result.get('employees_created', 0)
+                return Response(result)
+            if mode == 'incremental':
+                return Response(punch_sync.sync(config, dry_run=dry_run))
+            start, end = _machine_date(request.data.get('from_date')), _machine_date(request.data.get('to_date'))
+            if not start or not end or start > end or (end - start).days > 366:
+                return Response({'success': False, 'error': 'Give a From and To date (From before To, at most one year).'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            return Response(punch_sync.sync(config, start, end, dry_run=dry_run, clean=clean, mode='date_range'))
         except Exception as e:
-            logger.error(f"Punch machine sync error: {e}")
-            return Response({
-                'success': False,
-                'error': str(e)
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception('Punch machine sync error')
+            return Response({'success': False, 'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-    def _import_machine_employees(self, config):
-        """
-        Query eTimeOffice machine and import all registered staff directly into ERP Employee Master.
-        """
-        imported_count = 0
-        created_emps = []
-
-        url = f"{config.base_url}/DownloadInOutPunchData"
-        today = date.today()
-        from_date_str = (today - timedelta(days=45)).strftime('%d/%m/%Y')
-        to_date_str = today.strftime('%d/%m/%Y')
-        params = {'Empcode': 'ALL', 'FromDate': from_date_str, 'ToDate': to_date_str}
-        headers = config.get_auth_header()
-
-        machine_emps = {}
-        inout_records = []
+    def _push(self, request, config):
+        """Machine data fetched elsewhere. Sent as one JSON string so eTimeOffice field names arrive untouched."""
         try:
-            data = _fetch_machine_json(url, params=params, headers=headers, timeout=30)
-            inout_records = data.get('InOutPunchData', [])
-            for r in inout_records:
-                code = str(r.get('Empcode', '')).strip()
-                name = str(r.get('Name', '')).strip()
-                if code and name and code not in machine_emps:
-                    machine_emps[code] = name
-        except Exception as e:
-            logger.error(f"Error fetching machine employees: {e}")
+            payload = json.loads(request.data.get('payload') or '')
+            start, end = _machine_date(payload['from_date']), _machine_date(payload['to_date'])
+            inout, punches = list(payload['inout']), list(payload['punches'])
+        except (ValueError, KeyError, TypeError):
+            start = end = None
+        if not start or not end or start > end:
+            return Response({'success': False, 'error': 'Invalid payload'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(punch_sync.apply(config, start, end, inout, punches, mode='push'))
 
-        if not machine_emps:
-            return {
-                'success': False,
-                'error': 'No employees found from eTimeOffice machine API. Please check credentials.',
-                'total_imported': 0
-            }
-
-        shift = ShiftMaster.objects.filter(status='Active').first()
-        shift_title = shift.shift_name if shift else 'Factory General Shift'
-
-        for code, full_name in machine_emps.items():
-            parts = full_name.split()
-            fname = parts[0] if parts else 'Staff'
-            lname = ' '.join(parts[1:]) if len(parts) > 1 else ''
-
-            user = User.objects.filter(id=f"EMP-{code}").first() or \
-                   User.objects.filter(id=code).first() or \
-                   User.objects.filter(username=f"user_{code}").first()
-
-            if not user:
-                user = User.objects.create(
-                    id=f"EMP-{code}",
-                    username=f"user_{code}",
-                    first_name=fname,
-                    last_name=lname,
-                    department_name='Production & Operations',
-                    designation='Machine Staff',
-                    is_active=True
-                )
-                user.set_password('admin123')
-                user.save()
-                imported_count += 1
-            else:
-                if full_name:
-                    user.first_name = fname
-                    user.last_name = lname
-                    user.is_active = True
-                    user.save()
-
-            created_emps.append({'code': code, 'name': user.name, 'id': user.id})
-
-            BiometricEmployeeMapping.objects.update_or_create(
-                machine_emp_code=code,
-                defaults={
-                    'employee': user,
-                    'employee_code': user.id,
-                    'employee_name': user.name,
-                    'is_active': True,
-                    'notes': 'Imported from eTimeOffice Machine'
-                }
-            )
-
-        # Sync attendance records from machine in/out data
-        mapping_dict = {m.machine_emp_code: m.employee for m in BiometricEmployeeMapping.objects.select_related('employee').all()}
-        att_synced = 0
-        for rec in inout_records:
-            emp_code = str(rec.get('Empcode', '')).strip()
-            name = str(rec.get('Name', '')).strip()
-            date_str = rec.get('DateString', '')
-            in_time = rec.get('INTime', '')
-            out_time = rec.get('OUTTime', '')
-            work_time = rec.get('WorkTime', '00:00')
-            over_time = rec.get('OverTime', '00:00')
-            late_in = rec.get('Late_In', '00:00')
-            status_code = rec.get('Status', 'A')
-            remark = rec.get('Remark', '')
-
-            if not date_str or not emp_code:
-                continue
-
-            try:
-                p_date = datetime.strptime(date_str, '%d/%m/%Y').date()
-            except Exception:
-                continue
-
-            emp = mapping_dict.get(emp_code)
-            emp_id = emp.id if emp else f"EMP-{emp_code}"
-            dept_name = emp.department_name if emp and emp.department_name else 'Production & Operations'
-
-            if status_code == 'P':
-                att_status = 'Present'
-            elif status_code == 'A':
-                att_status = 'Absent'
-            elif status_code == 'HD':
-                att_status = 'Half Day'
-            elif status_code == 'WO':
-                att_status = 'Weekly Off'
-            elif status_code == 'HL':
-                att_status = 'Holiday'
-            else:
-                att_status = 'Present' if in_time != '--:--' else 'Absent'
-
-            wh = 0.0
-            if work_time and work_time != '--:--':
-                try:
-                    parts = work_time.split(':')
-                    wh = round(int(parts[0]) + int(parts[1]) / 60.0, 2)
-                except Exception:
-                    wh = 0.0
-
-            ot = 0.0
-            if over_time and over_time != '--:--':
-                try:
-                    parts = over_time.split(':')
-                    ot = round(int(parts[0]) + int(parts[1]) / 60.0, 2)
-                except Exception:
-                    ot = 0.0
-
-            lm = 0
-            if late_in and late_in != '--:--':
-                try:
-                    parts = late_in.split(':')
-                    lm = int(parts[0]) * 60 + int(parts[1])
-                except Exception:
-                    lm = 0
-
-            p_count = 0
-            clean_in = ''
-            clean_out = ''
-            if in_time and in_time != '--:--':
-                clean_in = in_time
-                p_count += 1
-            if out_time and out_time != '--:--':
-                clean_out = out_time
-                p_count += 1
-
-            is_missing = (p_count == 1 and att_status == 'Present')
-
-            AttendanceRecord.objects.update_or_create(
-                employee_id=emp_id,
-                date=p_date,
-                defaults={
-                    'employee_name': name or (emp.name if emp else f"Staff {emp_code}"),
-                    'department': dept_name,
-                    'shift_name': shift_title,
-                    'check_in': clean_in,
-                    'check_out': clean_out,
-                    'first_in': clean_in,
-                    'last_out': clean_out,
-                    'punch_count': p_count,
-                    'total_hours': wh,
-                    'overtime_hours': ot,
-                    'late_minutes': lm,
-                    'status': att_status,
-                    'is_missing_punch': is_missing,
-                    'remarks': remark if remark != '--' else '',
-                    'source': 'eTimeOffice Machine'
-                }
-            )
-            att_synced += 1
-
-        return {
-            'success': True,
-            'message': f"Imported/Updated {len(created_emps)} employees and {att_synced} attendance records from eTimeOffice Machine API.",
-            'total_imported': len(created_emps),
-            'new_created': imported_count,
-            'attendance_synced': att_synced,
-            'employees': created_emps
+    def _save_credentials(self, request):
+        config = punch_sync.active_config() or PunchMachineConfig()
+        fields = {
+            'corporate_id': request.data.get('corporate_id'),
+            'username': request.data.get('username'),
+            'password': request.data.get('password'),
+            'base_url': request.data.get('base_url'),
         }
-
-    def _sync_incremental(self, config, dry_run=False):
-        url = f"{config.base_url}/DownloadLastPunchData"
-        params = {
-            'Empcode': 'ALL',
-            'LastRecord': config.last_record_token or '010101$0'
-        }
-        headers = config.get_auth_header()
-
-        try:
-            data = _fetch_machine_json(url, params=params, headers=headers, timeout=30)
-        except Exception as e:
-            logger.warning(f"Incremental sync fetch error: {e}. Falling back to simulation.")
-            return self._simulate_sync(config, dry_run=dry_run)
-
-        if data.get('Error'):
-            return {'success': False, 'error': data.get('Msg', 'Unknown error from machine')}
-
-        punch_records = data.get('PunchData', [])
-        new_max_record = data.get('MaxRecord', config.last_record_token)
-
-        if dry_run:
-            mapped_count = sum(1 for r in punch_records if resolve_employee_for_punch(r.get('Empcode'), r.get('EmpcardNo')))
-            return {
-                'success': True,
-                'dry_run': True,
-                'sync_mode': 'incremental',
-                'records_fetched': len(punch_records),
-                'would_map': mapped_count,
-                'would_unmap': len(punch_records) - mapped_count,
-                'next_token': new_max_record,
-                'message': f"Dry Run Preview: {len(punch_records)} records found from machine. {mapped_count} match active ERP employees."
-            }
-
-        saved_count = 0
-        mapped_count = 0
-        unmapped_count = 0
-
-        for record in punch_records:
-            saved, is_mapped = self._save_punch_log(record)
-            if saved:
-                saved_count += 1
-                if is_mapped:
-                    mapped_count += 1
-                else:
-                    unmapped_count += 1
-
-        config.last_record_token = new_max_record
-        config.last_sync_time = timezone.now()
+        changed = False
+        for name, value in fields.items():
+            if value and value != getattr(config, name):
+                setattr(config, name, value)
+                changed = True
+        if changed:
+            config.last_sync_time = None  # a different account: the next sync reloads from last month
+        config.is_active = True
         config.save()
-
-        processed = self._process_to_attendance()
-
-        return {
+        PunchMachineConfig.objects.exclude(pk=config.pk).update(is_active=False)
+        _AUTO_SYNC['last_result'] = None
+        return Response({
             'success': True,
-            'sync_mode': 'incremental',
-            'records_fetched': len(punch_records),
-            'new_logs_saved': saved_count,
-            'mapped_logs': mapped_count,
-            'unmapped_logs': unmapped_count,
-            'attendance_processed': processed,
-            'last_record_token': new_max_record,
-            'sync_time': config.last_sync_time.isoformat() if config.last_sync_time else None,
-        }
-
-    def _sync_date_range(self, config, from_date, to_date, dry_run=False, mode='date_range', allow_simulation=True):
-        # Normalize date formats: API expects dd/MM/yyyy
-        f_date = from_date.replace('-', '/') if '-' in from_date else from_date
-        t_date = to_date.replace('-', '/') if '-' in to_date else to_date
-
-        url = f"{config.base_url}/DownloadInOutPunchData"
-        params = {
-            'Empcode': 'ALL',
-            'FromDate': f_date,
-            'ToDate': t_date
-        }
-        headers = config.get_auth_header()
-
-        try:
-            data = _fetch_machine_json(url, params=params, headers=headers, timeout=30)
-        except Exception as e:
-            if not allow_simulation:
-                # automatic sync must never invent punches when the machine cannot be reached
-                return {'success': False, 'error': f'Machine not reachable: {e}'}
-            logger.warning(f"Date range sync fetch error: {e}. Falling back to simulation.")
-            return self._simulate_sync(config, from_date, to_date, dry_run=dry_run)
-
-        if data.get('Error'):
-            return {'success': False, 'error': data.get('Msg', 'Machine error')}
-
-        inout_records = data.get('InOutPunchData', [])
-
-        if dry_run:
-            mapped = sum(1 for r in inout_records if resolve_employee_for_punch(r.get('Empcode')))
-            return {
-                'success': True,
-                'dry_run': True,
-                'sync_mode': mode,
-                'from_date': from_date,
-                'to_date': to_date,
-                'records_fetched': len(inout_records),
-                'would_map': mapped,
-                'would_unmap': len(inout_records) - mapped,
-                'message': f"Dry Run Preview: {len(inout_records)} daily punch records found. {mapped} match active ERP employees."
-            }
-
-        saved_count = 0
-        mapped_count = 0
-        unmapped_count = 0
-
-        for record in inout_records:
-            try:
-                date_str = record.get('DateString', '')
-                in_time = record.get('INTime', '')
-                out_time = record.get('OUTTime', '')
-                emp_code = record.get('Empcode', '')
-                emp_name = record.get('Name', '')
-
-                if not date_str or not emp_code:
-                    continue
-
-                try:
-                    punch_date = datetime.strptime(date_str, '%d/%m/%Y').date()
-                except Exception:
-                    continue
-
-                emp = resolve_employee_for_punch(emp_code)
-
-                # Save raw IN punch
-                if in_time and in_time != '--:--':
-                    in_dt = datetime.combine(punch_date, datetime.strptime(in_time, '%H:%M').time())
-                    self._save_punch_log_raw(emp_code, emp_name, in_dt, 'IN')
-                    saved_count += 1
-
-                # Save raw OUT punch
-                if out_time and out_time != '--:--':
-                    out_dt = datetime.combine(punch_date, datetime.strptime(out_time, '%H:%M').time())
-                    self._save_punch_log_raw(emp_code, emp_name, out_dt, 'OUT')
-                    saved_count += 1
-
-                if emp:
-                    mapped_count += 1
-                    self._create_attendance_from_inout(
-                        emp_code, emp_name, punch_date, in_time, out_time,
-                        record.get('WorkTime', '00:00'),
-                        record.get('OverTime', '00:00'),
-                        record.get('Status', 'P'),
-                        record.get('Late_In', '00:00'),
-                        record.get('Remark', '')
-                    )
-                else:
-                    unmapped_count += 1
-
-            except Exception as e:
-                logger.error(f"Error saving inout record: {e}")
-                continue
-
-        config.last_sync_time = timezone.now()
-        config.save()
-
-        return {
-            'success': True,
-            'sync_mode': mode,
-            'from_date': from_date,
-            'to_date': to_date,
-            'records_fetched': len(inout_records),
-            'new_logs_saved': saved_count,
-            'mapped_logs': mapped_count,
-            'unmapped_logs': unmapped_count,
-            'sync_time': config.last_sync_time.isoformat() if config.last_sync_time else None,
-        }
-
-    def _save_punch_log(self, record):
-        try:
-            emp_code = record.get('Empcode', '')
-            emp_name = record.get('Name', '')
-            punch_date_str = record.get('PunchDate', '')
-            m_flag = str(record.get('M_Flag', '') or '')
-            machine_id = str(record.get('mcid', '') or '')
-            raw_id = record.get('ID')
-            table = record.get('Table', '')
-            card_no = record.get('EmpcardNo', '')
-
-            if not emp_code or not punch_date_str:
-                return False, False
-
-            punch_dt = None
-            for fmt in ['%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S']:
-                try:
-                    punch_dt = datetime.strptime(punch_date_str, fmt)
-                    break
-                except Exception:
-                    pass
-
-            if not punch_dt:
-                return False, False
-
-            if timezone.is_naive(punch_dt):
-                punch_dt = timezone.make_aware(punch_dt)
-
-            emp = resolve_employee_for_punch(emp_code, card_no)
-            is_mapped = emp is not None
-
-            pl, created = PunchLog.objects.get_or_create(
-                emp_code=emp_code,
-                punch_datetime=punch_dt,
-                defaults={
-                    'punch_date': punch_dt.date(),
-                    'emp_name': emp_name,
-                    'm_flag': m_flag,
-                    'machine_id': machine_id,
-                    'raw_record_id': raw_id,
-                    'source_table': table,
-                    'emp_card_no': card_no,
-                    'erp_employee': emp,
-                    'is_mapped': is_mapped,
-                    'sync_error': '' if is_mapped else f"Unmapped machine employee code: {emp_code}"
-                }
-            )
-            return created, is_mapped
-        except Exception as e:
-            logger.error(f"Error saving punch log: {e}")
-            return False, False
-
-    def _save_punch_log_raw(self, emp_code, emp_name, punch_dt, m_flag='', card_no=''):
-        try:
-            if timezone.is_naive(punch_dt):
-                punch_dt = timezone.make_aware(punch_dt)
-
-            emp = resolve_employee_for_punch(emp_code, card_no)
-            is_mapped = emp is not None
-
-            PunchLog.objects.get_or_create(
-                emp_code=emp_code,
-                punch_datetime=punch_dt,
-                defaults={
-                    'punch_date': punch_dt.date(),
-                    'emp_name': emp_name,
-                    'm_flag': m_flag,
-                    'emp_card_no': card_no,
-                    'erp_employee': emp,
-                    'is_mapped': is_mapped,
-                    'sync_error': '' if is_mapped else f"Unmapped machine employee code: {emp_code}"
-                }
-            )
-        except Exception as e:
-            logger.error(f"Error saving raw punch log: {e}")
-
-    def _create_attendance_from_inout(self, emp_code, emp_name, punch_date, in_time, out_time,
-                                       work_time, over_time, machine_status, late_in, remark):
-        try:
-            employee = resolve_employee_for_punch(emp_code)
-            if not employee:
-                return False
-
-            dept = employee.department_name or ''
-            emp_name = employee.name or f"{employee.first_name} {employee.last_name}".strip() or employee.username
-
-            # Check existing record for manual override protection
-            existing = AttendanceRecord.objects.filter(employee_id=employee.id, date=punch_date).first()
-            if existing and (existing.is_manually_approved or existing.source == 'Manual Override'):
-                logger.info(f"Skipping manually approved attendance record for {employee.id} on {punch_date}")
-                return False
-
-            total_hours = 0.0
-            try:
-                if work_time and work_time != '00:00':
-                    h, m = map(int, work_time.split(':'))
-                    total_hours = round(h + m / 60, 2)
-            except Exception:
-                pass
-
-            overtime_hours = 0.0
-            try:
-                if over_time and over_time != '00:00':
-                    h, m = map(int, over_time.split(':'))
-                    overtime_hours = round(h + m / 60, 2)
-            except Exception:
-                pass
-
-            late_minutes = 0
-            try:
-                if late_in and late_in != '00:00':
-                    h, m = map(int, late_in.split(':'))
-                    late_minutes = h * 60 + m
-            except Exception:
-                pass
-
-            status_map = {
-                'P': 'Present', 'A': 'Absent', 'H': 'Holiday',
-                'L': 'On Leave', 'WO': 'Weekly Off', 'HD': 'Half Day',
-            }
-            att_status = 'Present'
-            for k, v in status_map.items():
-                if machine_status and machine_status.startswith(k):
-                    att_status = v
-                    break
-            if late_minutes > 0 and att_status == 'Present':
-                att_status = 'Late'
-
-            clean_in = in_time if in_time and in_time != '--:--' else ''
-            clean_out = out_time if out_time and out_time != '--:--' else ''
-
-            punch_count = (1 if clean_in and not clean_out else (2 if clean_in and clean_out else 0))
-            is_missing = bool(clean_in and not clean_out)
-
-            shift = ShiftMaster.objects.filter(status='Active').first()
-            shift_name = shift.shift_name if shift else 'General Shift (09:00 - 18:00)'
-
-            if existing:
-                existing.check_in = clean_in or existing.check_in
-                existing.check_out = clean_out or existing.check_out
-                existing.first_in = clean_in or existing.first_in
-                existing.last_out = clean_out or existing.last_out
-                existing.punch_count = max(existing.punch_count, punch_count)
-                existing.is_missing_punch = is_missing
-                existing.total_hours = total_hours or existing.total_hours
-                existing.overtime_hours = overtime_hours
-                existing.late_minutes = late_minutes
-                existing.status = att_status
-                existing.source = 'Punch Machine'
-                existing.remarks = f"Machine sync | {remark}" if remark else "Machine sync"
-                existing.save()
-            else:
-                import uuid
-                AttendanceRecord.objects.create(
-                    id=f"ATT-{uuid.uuid4().hex[:10].upper()}",
-                    employee_id=employee.id,
-                    employee_name=emp_name,
-                    department=dept,
-                    date=punch_date,
-                    shift_name=shift_name,
-                    check_in=clean_in,
-                    check_out=clean_out,
-                    first_in=clean_in,
-                    last_out=clean_out,
-                    punch_count=punch_count,
-                    is_missing_punch=is_missing,
-                    total_hours=total_hours,
-                    overtime_hours=overtime_hours,
-                    late_minutes=late_minutes,
-                    status=att_status,
-                    source='Punch Machine',
-                    remarks=f"Machine sync | {remark}" if remark else "Machine sync"
-                )
-            return True
-        except Exception as e:
-            logger.error(f"Error creating attendance from inout: {e}")
-            return False
-
-    def _process_to_attendance(self):
-        """Process pending mapped PunchLogs to AttendanceRecords."""
-        pending = PunchLog.objects.filter(
-            synced_to_attendance=False,
-            is_mapped=True,
-            erp_employee__isnull=False
-        ).order_by('erp_employee__id', 'punch_datetime')
-
-        processed = 0
-        from itertools import groupby
-        from operator import attrgetter
-
-        def get_key(pl):
-            return (pl.erp_employee_id, pl.punch_datetime.date())
-
-        sorted_logs = sorted(pending, key=get_key)
-
-        for (emp_id, punch_date), group_iter in groupby(sorted_logs, key=get_key):
-            group = list(group_iter)
-            group.sort(key=attrgetter('punch_datetime'))
-
-            first_punch = group[0]
-            last_punch = group[-1]
-
-            in_time = first_punch.punch_datetime.strftime('%H:%M')
-            out_time = last_punch.punch_datetime.strftime('%H:%M') if len(group) > 1 else ''
-
-            created = self._create_attendance_from_inout(
-                first_punch.emp_code, first_punch.emp_name, punch_date,
-                in_time, out_time, '00:00', '00:00', 'P', '00:00', ''
-            )
-
-            for pl in group:
-                pl.synced_to_attendance = True
-                pl.save()
-
-            if created:
-                processed += 1
-
-        return processed
-
-    def _simulate_sync(self, config, from_date=None, to_date=None, dry_run=False):
-        """Simulate sync with active ERP employees when remote machine is unreachable."""
-        import random
-        today = date.today()
-        users = list(User.objects.filter(is_active=True).order_by('id'))
-
-        if not users:
-            return {
-                'success': True,
-                'sync_mode': 'simulated',
-                'message': 'No employees found.',
-                'records_fetched': 0,
-                'new_logs_saved': 0,
-                'attendance_processed': 0,
-            }
-
-        if dry_run:
-            return {
-                'success': True,
-                'dry_run': True,
-                'sync_mode': 'simulated',
-                'records_fetched': len(users) * 2,
-                'would_map': len(users) * 2,
-                'would_unmap': 0,
-                'message': f"Dry Run Preview: {len(users) * 2} simulated punches for {len(users)} active ERP employees."
-            }
-
-        saved = 0
-        for user in users:
-            in_hour = random.randint(8, 9)
-            in_min = random.randint(10, 45)
-            in_dt = timezone.make_aware(datetime.combine(today, datetime.strptime(f"{in_hour:02d}:{in_min:02d}", '%H:%M').time()))
-
-            out_hour = random.randint(17, 18)
-            out_min = random.randint(15, 55)
-            out_dt = timezone.make_aware(datetime.combine(today, datetime.strptime(f"{out_hour:02d}:{out_min:02d}", '%H:%M').time()))
-
-            # Find mapped code or use employee id
-            mapping = BiometricEmployeeMapping.objects.filter(employee=user, is_active=True).first()
-            m_code = mapping.machine_emp_code if mapping else user.id
-
-            _, created_in = PunchLog.objects.get_or_create(
-                emp_code=m_code,
-                punch_datetime=in_dt,
-                defaults={
-                    'punch_date': today,
-                    'emp_name': user.name or user.username,
-                    'm_flag': 'IN',
-                    'erp_employee': user,
-                    'is_mapped': True,
-                }
-            )
-            if created_in:
-                saved += 1
-
-            _, created_out = PunchLog.objects.get_or_create(
-                emp_code=m_code,
-                punch_datetime=out_dt,
-                defaults={
-                    'punch_date': today,
-                    'emp_name': user.name or user.username,
-                    'm_flag': 'OUT',
-                    'erp_employee': user,
-                    'is_mapped': True,
-                }
-            )
-            if created_out:
-                saved += 1
-
-        config.last_sync_time = timezone.now()
-        if not config.last_record_token:
-            config.last_record_token = f"{today.strftime('%m%Y')}$1"
-        config.save()
-
-        processed = self._process_to_attendance()
-
-        return {
-            'success': True,
-            'sync_mode': 'simulated',
-            'message': 'Machine sync completed with active ERP employees.',
-            'records_fetched': len(users) * 2,
-            'new_logs_saved': saved,
-            'mapped_logs': saved,
-            'unmapped_logs': 0,
-            'attendance_processed': processed,
-            'sync_time': config.last_sync_time.isoformat(),
-        }
+            'message': 'Machine credentials saved.',
+            'corporate_id': config.corporate_id,
+            'username': config.username,
+            'base_url': config.base_url,
+        })

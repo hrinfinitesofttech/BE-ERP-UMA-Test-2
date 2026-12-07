@@ -574,7 +574,7 @@ class PunchMachineConfig(models.Model):
         import base64
         raw = f"{self.corporate_id}:{self.username}:{self.password}:true"
         encoded = base64.b64encode(raw.encode()).decode()
-        return {'Authorization': encoded}
+        return {'Authorization': f'Basic {encoded}'}
 
     def save(self, *args, **kwargs):
         if not self.id:
