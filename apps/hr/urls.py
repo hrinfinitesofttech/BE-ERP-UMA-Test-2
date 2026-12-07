@@ -15,11 +15,14 @@ from .views import (
     BiometricEmployeeMappingViewSet,
 )
 from .letter_views import CompanyPolicyView, HRLetterViewSet
+from .record_views import FullFinalSettlementViewSet, ShiftRosterViewSet
 
 router = DefaultRouter()
 router.register('designations', DesignationViewSet, basename='designation')
 router.register('employee-documents', EmployeeDocumentViewSet, basename='employee-document')
 router.register('shifts', ShiftMasterViewSet, basename='shift')
+router.register('shift-rosters', ShiftRosterViewSet, basename='hr-shift-roster')
+router.register('full-final-settlements', FullFinalSettlementViewSet, basename='hr-full-final-settlement')
 router.register('attendance-records', AttendanceRecordViewSet, basename='attendance-record')
 router.register('leave-types', LeaveTypeViewSet, basename='leave-type')
 router.register('leave-balances', LeaveBalanceViewSet, basename='leave-balance')

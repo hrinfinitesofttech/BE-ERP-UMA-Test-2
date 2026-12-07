@@ -710,3 +710,25 @@ class HRLetter(SoftDeleteModel):
 
     def __str__(self):
         return f'{self.letter_number} - {self.get_letter_type_display()} - {self.employee_name}'
+
+
+class ShiftRoster(models.Model):
+    """Which shift an employee works on a given day (HR → Shift Roster). The screen's fields are kept as they are."""
+    id = models.CharField(max_length=64, primary_key=True)
+    employee_id = models.CharField(max_length=64, db_index=True)
+    data = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+
+class FullFinalSettlement(models.Model):
+    """Full & final settlement of an employee who is leaving (HR → Full & Final Settlement)."""
+    id = models.CharField(max_length=64, primary_key=True)
+    employee_id = models.CharField(max_length=64, db_index=True)
+    data = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']

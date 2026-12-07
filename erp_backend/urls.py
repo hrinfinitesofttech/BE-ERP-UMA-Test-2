@@ -123,6 +123,7 @@ from apps.maintenance.views import (
     ServiceContractViewSet,
     DowntimeRecordViewSet,
 )
+from apps.hr.record_views import FullFinalSettlementViewSet, ShiftRosterViewSet
 from apps.hr.views import (
     DesignationViewSet,
     EmployeeDocumentViewSet,
@@ -304,6 +305,8 @@ api_router.register(r'downtime-records', DowntimeRecordViewSet, basename='downti
 api_router.register(r'designations', DesignationViewSet, basename='designation')
 api_router.register(r'employee-documents', EmployeeDocumentViewSet, basename='employee-document')
 api_router.register(r'shifts', ShiftMasterViewSet, basename='shift')
+api_router.register(r'shift-rosters', ShiftRosterViewSet, basename='shift-roster')
+api_router.register(r'full-final-settlements', FullFinalSettlementViewSet, basename='full-final-settlement')
 api_router.register(r'attendance-records', AttendanceRecordViewSet, basename='attendance-record')
 api_router.register(r'leave-types', LeaveTypeViewSet, basename='leave-type')
 api_router.register(r'leave-balances', LeaveBalanceViewSet, basename='leave-balance')
