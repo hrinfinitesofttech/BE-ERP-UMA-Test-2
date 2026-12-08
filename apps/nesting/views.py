@@ -11,7 +11,8 @@ from rest_framework.response import Response
 from apps.core.models import Notification
 from apps.core.rbac_permissions import is_admin
 
-from .models import NestingHandover, NestingJob, NestingTask, SheetUsage
+from .cutting_permission import finish_if_all_cut
+from .models import CuttingPermission, NestingHandover, NestingJob, NestingTask, SheetUsage
 from .serializers import (
     NestingHandoverSerializer, NestingJobDetailSerializer, NestingJobSerializer,
     NestingTaskSerializer, SheetUsageSerializer, job_summary,
@@ -349,6 +350,9 @@ class NestingTaskViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if qty > remaining:
             return err(f'Only {remaining} more can be cut for this task (required {task.required_qty}, '
                        f'already cut {task.cut_qty}).', remaining=remaining)
+        if not CuttingPermission.objects.filter(job=task.job, status='approved').exists():
+            return err('The admin has not given permission to start cutting this job. Request it first.',
+                       status.HTTP_403_FORBIDDEN)
         with transaction.atomic():
             task.cut_qty += qty
             task.cut_log = list(task.cut_log) + [{
@@ -356,6 +360,7 @@ class NestingTaskViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 'note': body(request, 'note', 'remarks', default='')}]
             task.save()
             task.job.refresh_status()
+            finish_if_all_cut(task.job, actor(request))
         return Response(NestingTaskSerializer(task).data)
 
     @action(detail=True, methods=['post'], url_path='hand-over')

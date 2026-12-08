@@ -243,3 +243,25 @@ class SheetUsage(SoftDeleteModel):
     @property
     def net_cost(self):
         return round(self.net_weight_kg * self.rate_per_kg, 2)
+
+
+class CuttingPermission(models.Model):
+    """Permission to run a cutting machine for one job. Nesting asks, an admin decides, and a machine runs one
+    permitted job at a time: the next permission is given only after that cutting is finished."""
+    STATUS_CHOICES = [('pending', 'Waiting for admin'), ('approved', 'Approved - cutting allowed'),
+                      ('rejected', 'Rejected'), ('completed', 'Cutting finished')]
+
+    job = models.ForeignKey(NestingJob, on_delete=models.CASCADE, related_name='cutting_permissions')
+    machine = models.CharField(max_length=150)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    requested_by = models.CharField(max_length=150, blank=True, default='')
+    requested_at = models.DateTimeField(auto_now_add=True)
+    note = models.CharField(max_length=255, blank=True, default='')
+    decided_by = models.CharField(max_length=150, blank=True, default='')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    reason = models.CharField(max_length=255, blank=True, default='')
+    finished_by = models.CharField(max_length=150, blank=True, default='')
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-requested_at', '-id']

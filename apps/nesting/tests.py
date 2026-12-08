@@ -2,6 +2,7 @@ from django.contrib.auth import get_user_model
 from rest_framework.test import APITestCase
 
 from apps.designer.models import DesignJob, Drawing2D
+from apps.nesting.models import CuttingPermission
 
 
 class NestingFlowTests(APITestCase):
@@ -52,6 +53,9 @@ class NestingFlowTests(APITestCase):
             'jobId': job_id, 'partName': 'Shell Plate', 'thicknessMm': 10, 'requiredQty': 10}, format='json')
         self.assertEqual(t.status_code, 201, t.content)
         tid = t.json()['id']
+
+        # the admin permits cutting this job
+        CuttingPermission.objects.create(job_id=job_id, machine='Plasma-1', status='approved')
 
         # cannot hand over before cutting, cannot over-cut
         self.assertEqual(self.client.post(f'/api/nesting/tasks/{tid}/hand-over/', {'qty': 1}, format='json').status_code, 400)
