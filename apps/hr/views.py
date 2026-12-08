@@ -4,6 +4,7 @@ from rest_framework import viewsets, status, permissions
 from rest_framework.views import APIView
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from django.db.models import Q
 from django.utils import timezone
 from apps.authentication.models import User
 from apps.core.rbac_permissions import (
@@ -83,6 +84,20 @@ class LeaveBalanceViewSet(viewsets.ModelViewSet):
             dept_name = getattr(user, 'department_name', '')
             return (LeaveBalance.objects.filter(department__iexact=dept_name) if dept_name else LeaveBalance.objects.filter(employee_id=user.id)).order_by('-id')
         return LeaveBalance.objects.filter(employee_id=user.id).order_by('-id')
+
+
+def attendance_staff(attended_ids):
+    """
+    Who an attendance sheet is about: the employees on the punch machine, plus anyone else who has attendance in the
+    period. Accounts that are not on the machine are not "Absent". Until the machine list is known: all active users.
+    """
+    users = User.objects.filter(is_active=True).order_by('id')
+    config = punch_sync.active_config()
+    if not config or not config.machine_codes:
+        return users
+    on_machine = BiometricEmployeeMapping.objects.filter(
+        is_active=True, machine_emp_code__in=config.machine_codes).values_list('employee_id', flat=True)
+    return users.filter(Q(id__in=on_machine) | Q(id__in=list(attended_ids)))
 
 
 class AttendanceRecordViewSet(viewsets.ModelViewSet):
@@ -421,7 +436,6 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         is_sunday = selected_date.weekday() == weekly_off_weekday()
         holiday = Holiday.objects.filter(holiday_date=selected_date).first()
 
-        all_employees = User.objects.filter(is_active=True).order_by('id')
         mappings = {
             m.employee_id: m.machine_emp_code
             for m in BiometricEmployeeMapping.objects.filter(is_active=True)
@@ -431,6 +445,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             r.employee_id: r
             for r in AttendanceRecord.objects.filter(date=selected_date)
         }
+        all_employees = attendance_staff(records_map)
 
         leaves_map = {
             lr.employee_id: lr
@@ -590,7 +605,6 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         start_date = date(year, month, 1)
         end_date = date(year, month, num_days)
 
-        all_employees = User.objects.filter(is_active=True).order_by('id')
         mappings = {
             m.employee_id: m.machine_emp_code
             for m in BiometricEmployeeMapping.objects.filter(is_active=True)
@@ -600,6 +614,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         records_by_emp = {}
         for r in records:
             records_by_emp.setdefault(r.employee_id, {})[r.date.isoformat()] = r
+        all_employees = attendance_staff(records_by_emp)
 
         holidays = {h.holiday_date.isoformat(): h.holiday_name for h in Holiday.objects.filter(holiday_date__gte=start_date, holiday_date__lte=end_date)}
 
@@ -741,7 +756,8 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         if start > end:
             start, end = end, start
 
-        users = User.objects.filter(is_active=True, deleted_at__isnull=True).exclude(username='e2e_admin')
+        attended = AttendanceRecord.objects.filter(date__gte=start, date__lte=end).values_list('employee_id', flat=True)
+        users = attendance_staff(set(attended)).filter(deleted_at__isnull=True).exclude(username='e2e_admin')
         user = request.user
         if not (is_super_admin(user) or is_admin(user)):
             users = users.filter(department_name=user.department_name) if (is_department_manager(user) and user.department_name) else users.filter(id=user.id)
@@ -2101,6 +2117,11 @@ class PunchMachineSyncView(APIView):
 
         total_active = User.objects.filter(is_active=True).count()
         mapped = BiometricEmployeeMapping.objects.filter(is_active=True).values_list('employee_id', flat=True).distinct().count()
+        machine = punch_sync.active_config()
+        if machine and machine.machine_codes:
+            total_active = len(machine.machine_codes)
+            mapped = BiometricEmployeeMapping.objects.filter(
+                is_active=True, machine_emp_code__in=machine.machine_codes).count()
         data = {
             'configured': False,
             'total_logs': PunchLog.objects.count(),

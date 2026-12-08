@@ -563,6 +563,7 @@ class PunchMachineConfig(models.Model):
     password = models.CharField(max_length=256, default='support')
     is_active = models.BooleanField(default=True)
     last_sync_time = models.DateTimeField(null=True, blank=True)
+    machine_codes = models.JSONField(default=list, blank=True)  # employees on the machine at the last sync
     last_record_token = models.CharField(max_length=256, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

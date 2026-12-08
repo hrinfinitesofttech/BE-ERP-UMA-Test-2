@@ -233,7 +233,12 @@ def apply(config, start, end, inout, punches, dry_run=False, clean=False, mode='
             transaction.set_rollback(True)
         else:
             config.last_sync_time = timezone.now()
-            config.save(update_fields=['last_sync_time', 'updated_at'])
+            # The machine lists everybody it has for today, punched or not: that is the staff attendance is about.
+            today = timezone.localdate().strftime('%d/%m/%Y')
+            codes = sorted({str(r.get('Empcode') or '').strip() for r in inout if r.get('DateString') == today} - {''})
+            if codes:
+                config.machine_codes = codes
+            config.save(update_fields=['last_sync_time', 'machine_codes', 'updated_at'])
 
     result.update({
         'success': True, 'dry_run': dry_run, 'sync_mode': mode,

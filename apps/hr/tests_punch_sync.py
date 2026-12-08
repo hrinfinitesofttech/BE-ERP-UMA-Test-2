@@ -126,3 +126,19 @@ class PunchSyncTests(TestCase):
                           {'action': 'push', 'payload': json.dumps(payload), 'clean': True}, format='json')
         self.assertEqual(res.status_code, 200, res.content)
         self.assertFalse(AttendanceRecord.objects.filter(employee_id=admin.id).exists())
+
+    def test_attendance_sheet_is_about_the_people_on_the_machine(self):
+        admin = User.objects.create(id='EMP-ADM', username='boss', role_type='super_admin', is_superuser=True)
+        User.objects.create(id='DEMO-101', username='demo')
+        client = APIClient()
+        client.force_authenticate(admin)
+        today = timezone.localdate()
+        rows = [row('0001', '08:40', '--:--', DateString=today.strftime('%d/%m/%Y')),
+                row('0002', '--:--', '--:--', name='B', Status='A', DateString=today.strftime('%d/%m/%Y'))]
+        before = client.get('/api/attendance-records/daily-sheet/', {'date': today.isoformat()}).json()
+        self.assertEqual(before['totalEmployees'], 2)  # no machine list yet: everybody
+        punch_sync.apply(self.config, today, today, rows, [])
+        sheet = client.get('/api/attendance-records/daily-sheet/', {'date': today.isoformat()}).json()
+        self.assertEqual(sorted(e['employeeId'] for e in sheet['employees']), ['EMP-0001', 'EMP-0002'])
+        month = client.get('/api/attendance-records/monthly-sheet/', {'month_year': today.strftime('%Y-%m')}).json()
+        self.assertEqual(month['totalEmployees'], 2)
