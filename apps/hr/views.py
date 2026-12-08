@@ -2175,7 +2175,7 @@ class PunchMachineSyncView(APIView):
             start = end = None
         if not start or not end or start > end:
             return Response({'success': False, 'error': 'Invalid payload'}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(punch_sync.apply(config, start, end, inout, punches, mode='push'))
+        return Response(punch_sync.apply(config, start, end, inout, punches, clean=bool(request.data.get('clean')), mode='push'))
 
     def _save_credentials(self, request):
         config = punch_sync.active_config() or PunchMachineConfig()

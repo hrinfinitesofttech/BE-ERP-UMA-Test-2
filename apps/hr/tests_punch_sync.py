@@ -108,3 +108,9 @@ class PunchSyncTests(TestCase):
         res = client.post('/api/hr/punch-machine/sync/', {'action': 'push', 'payload': json.dumps(payload)}, format='json')
         self.assertEqual(res.status_code, 200, res.content)
         self.assertEqual(self.day().first_in, '08:40')
+        AttendanceRecord.objects.create(employee_id=admin.id, employee_name='x', department='', date=DAY,
+                                        check_in='09:11', source='Punch Machine')
+        res = client.post('/api/hr/punch-machine/sync/',
+                          {'action': 'push', 'payload': json.dumps(payload), 'clean': True}, format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(AttendanceRecord.objects.filter(employee_id=admin.id).exists())
