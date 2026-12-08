@@ -22,6 +22,8 @@ urlpatterns = [
     path('cutting/jobs/<int:pk>/<str:action>/', cutting.JobAction.as_view()),
     path('cutting/sheets/', cutting.Sheets.as_view()),
     path('cutting/sheets/<int:pk>/', cutting.SheetDetail.as_view()),
+    path('cutting/material-requests/', cutting.MaterialRequests.as_view()),
+    path('cutting/material-requests/<int:pk>/cancel/', cutting.MaterialRequestCancel.as_view()),
     path('cutting/issues/', cutting.Issues.as_view()),
     path('cutting/issues/<int:pk>/return/', cutting.IssueReturn.as_view()),
     path('cutting/scrap/', cutting.Scraps.as_view()),

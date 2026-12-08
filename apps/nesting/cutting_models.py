@@ -164,6 +164,31 @@ class SheetMovement(models.Model):
         ordering = ['-at', '-id']
 
 
+class MaterialRequest(models.Model):
+    """Sheets the Nesting Store does not have, asked from the Main or Production Store."""
+    number = models.CharField(max_length=30, unique=True, blank=True)
+    job = models.ForeignKey(CuttingJob, on_delete=models.CASCADE, related_name='material_requests')
+    from_store = models.CharField(max_length=20, default='Main Store')
+    material_type = models.CharField(max_length=30, default='MS')
+    thickness_mm = models.FloatField()
+    size = models.CharField(max_length=60, blank=True, default='')
+    quantity = models.IntegerField()
+    remarks = models.CharField(max_length=255, blank=True, default='')
+    status = models.CharField(max_length=10, default='open')        # open, done, cancelled
+    requested_by = models.CharField(max_length=150, blank=True, default='')
+    requested_at = models.DateTimeField(auto_now_add=True)
+    closed_by = models.CharField(max_length=150, blank=True, default='')
+    sheet = models.ForeignKey(CuttingSheet, null=True, blank=True, on_delete=models.SET_NULL, related_name='requests')
+
+    class Meta:
+        ordering = ['-requested_at', '-id']
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            self.number = number(MaterialRequest, 'NMR')
+        super().save(*args, **kwargs)
+
+
 class MaterialIssue(models.Model):
     number = models.CharField(max_length=30, unique=True, blank=True)
     job = models.ForeignKey(CuttingJob, on_delete=models.PROTECT, related_name='issues')

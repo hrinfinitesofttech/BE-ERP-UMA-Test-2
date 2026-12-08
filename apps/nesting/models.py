@@ -362,5 +362,5 @@ class JobWorkBill(_Numbered):
 # Nesting & Cutting department (internal projects and external job work)
 from .cutting_models import (  # noqa: E402,F401
     CuttingEntry, CuttingFile, CuttingJob, CuttingLog, CuttingPart, CuttingSettings, CuttingSheet, Dispatch,
-    MaterialIssue, NestingScrap, SheetMovement,
+    MaterialIssue, MaterialRequest, NestingScrap, SheetMovement,
 )

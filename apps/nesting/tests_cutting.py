@@ -168,3 +168,17 @@ class CuttingTests(TestCase):
         self.call(self.nesting, 'sheets/', {'materialType': 'MS', 'thicknessMm': 3, 'lengthMm': 2500, 'widthMm': 1250,
                                            'quantity': 5, 'itemCode': 'MS3', 'storeQty': 200}, status=400)
         self.assertEqual(len(self.call(self.nesting, 'sheets/', method='get')), 1)    # the refused one is not saved
+
+    def test_material_request_is_closed_when_the_sheets_arrive(self):
+        job = self.make_job()
+        ask = {'materialType': 'MS', 'thicknessMm': 3, 'quantity': 2}
+        self.act(job, 'material-request', ask, status=400)          # not approved yet
+        self.act(job, 'submit')
+        self.act(job, 'approve', client=self.admin)
+        self.act(job, 'material-request', ask)
+        wanted = self.call(self.nesting, 'material-requests/', method='get')[0]
+        sheet = self.sheet(requestId=wanted['id'], quantity=2)
+        done = self.call(self.nesting, 'material-requests/', method='get')[0]
+        self.assertEqual((done['status'], done['sheetNo']), ('done', sheet['sheetNo']))
+        self.call(self.nesting, 'sheets/', {'requestId': wanted['id'], 'thicknessMm': 3, 'quantity': 1, 'unitWeightKg': 5}, status=400)
+

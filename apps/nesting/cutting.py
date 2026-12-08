@@ -16,7 +16,7 @@ from apps.store import stock
 
 from .cutting_models import (
     DENSITY_KG_M3, CuttingEntry, CuttingFile, CuttingJob, CuttingLog, CuttingPart, CuttingSettings, CuttingSheet,
-    Dispatch, MaterialIssue, NestingScrap, SheetMovement, sheet_weight,
+    Dispatch, MaterialIssue, MaterialRequest, NestingScrap, SheetMovement, sheet_weight,
 )
 from .models import CuttingPermission
 
@@ -459,6 +459,27 @@ def issue(job, data, user):
     log(job, 'issue', user, f'{record.number}: {quantity} x {sheet.sheet_no} ({weight:g} kg)')
 
 
+def request_material(job, data, user):
+    if job.status not in ('approved', 'cutting', 'hold'):
+        raise Refused('Ask for material after the job is approved.')
+    thickness = num(data, 'thickness_mm', 'thickness', required=True)
+    record = MaterialRequest.objects.create(
+        job=job, from_store='Production Store' if data.get('from_store') == 'Production Store' else 'Main Store',
+        material_type=text(data, 'material_type', 30, 'MS') or 'MS', thickness_mm=thickness, size=text(data, 'size', 60),
+        quantity=whole(data, 'quantity', 'number of sheets', minimum=1, required=True), remarks=text(data, 'remarks', 255),
+        requested_by=name_of(user))
+    log(job, 'material_request', user, f'{record.number}: {record.quantity} x {record.material_type} {thickness:g} mm from {record.from_store}')
+    notify('store', 'Sheets needed by Nesting', f'{record.number} for {job.number}: {record.quantity} x '
+           f'{record.material_type} {thickness:g} mm {record.size}.', '/nesting/cutting/store', 'info', 'high')
+
+
+def request_row(r):
+    return {'id': r.id, 'number': r.number, 'job_id': r.job_id, 'job_number': r.job.number, 'party': r.job.party,
+            'from_store': r.from_store, 'material_type': r.material_type, 'thickness_mm': r.thickness_mm, 'size': r.size,
+            'quantity': r.quantity, 'remarks': r.remarks, 'status': r.status, 'requested_by': r.requested_by,
+            'requested_at': r.requested_at, 'closed_by': r.closed_by, 'sheet_no': r.sheet.sheet_no if r.sheet_id else ''}
+
+
 def return_material(issue_record, data, user):
     """Untouched sheets, reusable remnants, scrap and process loss against one issue."""
     if issue_record.settled:
@@ -699,7 +720,7 @@ def attach(job, data, user):
 JOB_ACTIONS = {
     'submit': submit, 'approve': approve, 'reject': reject, 'revision': revision, 'plan': plan, 'start': start, 'hold': hold,
     'entry': entry, 'issue': issue, 'material-in': receive_customer_material, 'dispatch': dispatch, 'bill': bill,
-    'close': close, 'cancel': cancel, 'file': attach,
+    'close': close, 'cancel': cancel, 'file': attach, 'material-request': request_material,
 }
 
 
@@ -731,6 +752,21 @@ def new_sheet(data, user, ownership='company', customer_name='', job=None, kind=
 
 def add_stock(data, user):
     """Add sheets to the Nesting Store. With `item_code` they are transferred out of the main / production store."""
+    wanted = None
+    if data.get('request_id'):
+        wanted = MaterialRequest.objects.select_for_update().filter(id=data['request_id'], status='open').first()
+        if not wanted:
+            raise Refused('That material request is already closed.')
+    sheet = _add_sheets(data, user)
+    if wanted:
+        wanted.status, wanted.closed_by, wanted.sheet = 'done', name_of(user), sheet
+        wanted.save()
+        notify('nesting', 'Sheets received', f'{wanted.number}: {sheet.quantity} sheet(s) are in the Nesting Store ({sheet.sheet_no}).',
+               f'/nesting/cutting/job/{wanted.job_id}', 'success')
+    return sheet
+
+
+def _add_sheets(data, user):
     item_code = text(data, 'item_code', 64)
     if not item_code:
         return new_sheet(data, user, remarks=text(data, 'remarks', 255))
@@ -918,6 +954,21 @@ class SheetDetail(_Base):
                 raise Refused('Sheet not found.', 404)
             adjust_sheet(sheet, request.data, request.user)
         return Response(sheet_row(sheet))
+
+
+class MaterialRequests(_Base):
+    def get(self, request):
+        return Response([request_row(r) for r in MaterialRequest.objects.select_related('job', 'sheet')])
+
+
+class MaterialRequestCancel(_Base):
+    def post(self, request, pk):
+        record = MaterialRequest.objects.select_related('job').filter(pk=pk, status='open').first()
+        if not record:
+            raise Refused('That material request is already closed.', 404)
+        record.status, record.closed_by = 'cancelled', name_of(request.user)
+        record.save()
+        return Response(request_row(record))
 
 
 class Issues(_Base):
