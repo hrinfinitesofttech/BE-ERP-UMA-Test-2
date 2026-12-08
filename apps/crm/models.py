@@ -409,3 +409,19 @@ class Activity(SoftDeleteModel):
 
     def __str__(self):
         return f"{self.title} on {self.entity_type}:{self.entity_id}"
+
+
+class ExhibitionExpense(models.Model):
+    """One expense of an exhibition. Their total is kept in Exhibition.actual_expenses."""
+    exhibition = models.ForeignKey(Exhibition, on_delete=models.CASCADE, related_name='expenses')
+    date = models.DateField()
+    category = models.CharField(max_length=80)
+    description = models.CharField(max_length=255, blank=True, default='')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    paid_by = models.CharField(max_length=150, blank=True, default='')
+    payment_mode = models.CharField(max_length=30, blank=True, default='')
+    created_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-date', '-id']

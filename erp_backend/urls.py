@@ -123,6 +123,7 @@ from apps.maintenance.views import (
     ServiceContractViewSet,
     DowntimeRecordViewSet,
 )
+from apps.crm.expense_views import ExhibitionExpenseViewSet
 from apps.hr.record_views import FullFinalSettlementViewSet, ShiftRosterViewSet
 from apps.hr.views import (
     DesignationViewSet,
@@ -194,6 +195,7 @@ api_router.register(r'opportunities', OpportunityViewSet, basename='opportunity'
 api_router.register(r'followups', FollowUpViewSet, basename='followup')
 api_router.register(r'visits', SiteVisitViewSet, basename='visit')
 api_router.register(r'exhibitions', ExhibitionViewSet, basename='exhibition')
+api_router.register(r'exhibition-expenses', ExhibitionExpenseViewSet, basename='exhibition-expense')
 api_router.register(r'quotations', QuotationViewSet, basename='quotation')
 api_router.register(r'customer-pos', CustomerPOViewSet, basename='customer-po')
 api_router.register(r'sales-orders', SalesOrderViewSet, basename='sales-order')
