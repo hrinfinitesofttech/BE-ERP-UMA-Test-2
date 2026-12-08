@@ -188,11 +188,16 @@ def main():
     if not cfg.read(args.config, encoding='utf-8'):
         raise SystemExit(f'Settings file not found: {args.config}')
 
-    # A continuous run first re-sends the last week, to cover the time this computer was switched off.
-    start = args.start or (date.today() - timedelta(days=7) if args.watch else None)
+    # A continuous run re-reads the last month when it starts and then every hour: this covers the time the computer
+    # was off, and corrections made later in eTimeOffice to earlier days.
+    start, full_at = args.start, 0
     while True:
+        if args.watch and not start and time.time() - full_at > 3600:
+            start = date.today() - timedelta(days=30)
         try:
             push(cfg, start or date.today() - timedelta(days=1), date.today(), args.clean)
+            if start:
+                full_at = time.time()
             start = None
         except urllib.error.HTTPError as e:
             if e.code == 401:
