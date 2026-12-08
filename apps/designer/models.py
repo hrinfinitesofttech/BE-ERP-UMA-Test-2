@@ -1,4 +1,6 @@
 from apps.core.softdelete import SoftDeleteModel
+import uuid
+
 from django.db import models
 from django.utils import timezone
 
@@ -260,3 +262,21 @@ class AssemblyDrawing(SoftDeleteModel):
         return f"{self.assembly_number} - {self.assembly_title}"
 
 
+
+
+def _file_id():
+    return uuid.uuid4().hex
+
+
+class DesignFile(models.Model):
+    """An uploaded design file, compressed (see design_files.py)."""
+    id = models.CharField(max_length=32, primary_key=True, default=_file_id, editable=False)
+    name = models.CharField(max_length=255)
+    design_job_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    size = models.PositiveIntegerField()              # of the original file
+    stored_size = models.PositiveIntegerField()       # in the database
+    sha256 = models.CharField(max_length=64)
+    compressed = models.BooleanField(default=True)
+    data = models.BinaryField()
+    uploaded_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)

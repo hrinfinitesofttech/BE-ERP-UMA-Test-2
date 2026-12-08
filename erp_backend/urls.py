@@ -47,6 +47,7 @@ from apps.projects.views import (
     ProjectDocumentViewSet,
     MasterTaskViewSet,
 )
+from apps.designer import design_files
 from apps.designer.views import (
     DesignJobViewSet,
     CustomerRequirementViewSet,
@@ -385,6 +386,8 @@ urlpatterns = [
 
     # Modular Namespaced URLs (mounted before the root convenience router so
     # that prefixes like api/projects/* are not swallowed by its <pk> routes)
+    path('api/design-files/', design_files.DesignFileUpload.as_view(), name='api-design-files'),
+    path('api/design-files/<str:pk>/download/', design_files.DesignFileDownload.as_view(), name='api-design-file-download'),
     path('api/projects/', include('apps.projects.urls')),
 
     path('api/', include(api_router.urls)),
