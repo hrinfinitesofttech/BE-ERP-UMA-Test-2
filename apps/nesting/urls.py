@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from . import job_work
+from . import cutting, job_work
 from .cutting_permission import CuttingPermissionViewSet
 from .views import NestingHandoverViewSet, NestingJobViewSet, NestingTaskViewSet, SheetUsageViewSet
 
@@ -17,5 +17,19 @@ for name, view in (('vendors', job_work.VendorViewSet), ('requests', job_work.Re
     router.register(f'job-work/{name}', view, basename=f'job-work-{name}')
 
 urlpatterns = [
+    path('cutting/jobs/', cutting.JobList.as_view()),
+    path('cutting/jobs/<int:pk>/', cutting.JobDetail.as_view()),
+    path('cutting/jobs/<int:pk>/<str:action>/', cutting.JobAction.as_view()),
+    path('cutting/sheets/', cutting.Sheets.as_view()),
+    path('cutting/sheets/<int:pk>/', cutting.SheetDetail.as_view()),
+    path('cutting/issues/', cutting.Issues.as_view()),
+    path('cutting/issues/<int:pk>/return/', cutting.IssueReturn.as_view()),
+    path('cutting/scrap/', cutting.Scraps.as_view()),
+    path('cutting/scrap/<int:pk>/dispose/', cutting.ScrapDispose.as_view()),
+    path('cutting/dispatches/', cutting.Dispatches.as_view()),
+    path('cutting/dispatches/<int:pk>/receive/', cutting.DispatchReceive.as_view()),
+    path('cutting/files/<int:pk>/', cutting.FileDetail.as_view()),
+    path('cutting/summary/', cutting.Summary.as_view()),
+    path('cutting/settings/', cutting.Settings.as_view()),
     path('', include(router.urls)),
 ]

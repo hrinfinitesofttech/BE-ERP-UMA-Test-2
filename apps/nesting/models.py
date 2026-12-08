@@ -357,3 +357,10 @@ class JobWorkBill(_Numbered):
     gst_percent = models.DecimalField(max_digits=5, decimal_places=2, default=18)
     paid_date = models.DateField(null=True, blank=True)
     remarks = models.TextField(blank=True, default='')
+
+
+# Nesting & Cutting department (internal projects and external job work)
+from .cutting_models import (  # noqa: E402,F401
+    CuttingEntry, CuttingFile, CuttingJob, CuttingLog, CuttingPart, CuttingSettings, CuttingSheet, Dispatch,
+    MaterialIssue, NestingScrap, SheetMovement,
+)
