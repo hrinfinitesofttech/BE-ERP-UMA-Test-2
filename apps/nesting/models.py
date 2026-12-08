@@ -265,3 +265,95 @@ class CuttingPermission(models.Model):
 
     class Meta:
         ordering = ['-requested_at', '-id']
+
+
+# ----------------------------------------------------------------------------- job work (outside processing)
+def _code(model, prefix):
+    from django.utils import timezone
+    head = f'{prefix}-{timezone.now().year}-'
+    n = model.objects.filter(number__startswith=head).count() + 1
+    while model.objects.filter(number=f'{head}{n:04d}').exists():
+        n += 1
+    return f'{head}{n:04d}'
+
+
+class _Numbered(models.Model):
+    PREFIX = ''
+    number = models.CharField(max_length=30, unique=True, blank=True)
+    created_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+        ordering = ['-created_at', '-id']
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            self.number = _code(type(self), self.PREFIX)
+        super().save(*args, **kwargs)
+
+
+class JobWorkVendor(models.Model):
+    name = models.CharField(max_length=200)
+    contact_person = models.CharField(max_length=150, blank=True, default='')
+    mobile = models.CharField(max_length=30, blank=True, default='')
+    email = models.EmailField(blank=True, default='')
+    gstin = models.CharField(max_length=20, blank=True, default='')
+    address = models.TextField(blank=True, default='')
+    processes = models.CharField(max_length=255, blank=True, default='')
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['name', 'id']
+
+
+class JobWorkRequest(_Numbered):
+    PREFIX = 'JWR'
+    job_reference = models.CharField(max_length=100, blank=True, default='')
+    process = models.CharField(max_length=100)
+    items = models.JSONField(default=list)          # [{line, name, qty, unit}]
+    required_date = models.DateField(null=True, blank=True)
+    remarks = models.TextField(blank=True, default='')
+    status = models.CharField(max_length=20, default='pending')   # pending, approved, rejected, ordered
+    decided_by = models.CharField(max_length=150, blank=True, default='')
+
+
+class JobWorkOrder(_Numbered):
+    PREFIX = 'JWO'
+    request = models.ForeignKey(JobWorkRequest, null=True, blank=True, on_delete=models.PROTECT, related_name='orders')
+    vendor = models.ForeignKey(JobWorkVendor, on_delete=models.PROTECT, related_name='orders')
+    job_reference = models.CharField(max_length=100, blank=True, default='')
+    process = models.CharField(max_length=100)
+    items = models.JSONField(default=list)          # [{line, name, qty, unit, rate}]
+    order_date = models.DateField()
+    due_date = models.DateField(null=True, blank=True)
+    remarks = models.TextField(blank=True, default='')
+    cancelled = models.BooleanField(default=False)
+
+
+class JobWorkMovement(_Numbered):
+    """Material sent to the vendor (outward, its number is the challan number) or received back (inward)."""
+    PREFIX = 'JWM'
+    order = models.ForeignKey(JobWorkOrder, on_delete=models.PROTECT, related_name='movements')
+    kind = models.CharField(max_length=8)           # outward, inward
+    date = models.DateField()
+    items = models.JSONField(default=list)          # [{line, qty, rejected}]
+    vehicle_no = models.CharField(max_length=40, blank=True, default='')
+    vendor_challan_no = models.CharField(max_length=60, blank=True, default='')
+    remarks = models.TextField(blank=True, default='')
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            self.number = _code(JobWorkMovement, 'JWC' if self.kind == 'outward' else 'JWI')
+        super().save(*args, **kwargs)
+
+
+class JobWorkBill(_Numbered):
+    PREFIX = 'JWB'
+    order = models.ForeignKey(JobWorkOrder, on_delete=models.PROTECT, related_name='bills')
+    vendor_bill_no = models.CharField(max_length=60)
+    bill_date = models.DateField()
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    gst_percent = models.DecimalField(max_digits=5, decimal_places=2, default=18)
+    paid_date = models.DateField(null=True, blank=True)
+    remarks = models.TextField(blank=True, default='')
