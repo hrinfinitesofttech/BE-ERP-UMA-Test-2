@@ -159,8 +159,8 @@ def push(cfg, start, end, clean=False):
             'punches': machine(cfg, 'DownloadPunchData', {'Empcode': 'ALL', 'FromDate': f'{a}_00:00', 'ToDate': f'{b}_23:59'}).get('PunchData') or [],
         }
         body = json.dumps(payload, sort_keys=True)
-        # Nothing new on the machine: stay quiet, but report in every 2 minutes so the ERP knows we are alive.
-        if body != _session['sent'] or time.time() - _session['sent_at'] > 120:
+        # Nothing new on the machine: stay quiet, but report in every minute so the ERP shows a current "last sync" time.
+        if body != _session['sent'] or time.time() - _session['sent_at'] > 50:
             if not _session['token']:
                 _session['token'] = call(f'{url}/auth/login/', body={'username': erp['username'], 'password': erp['password']})['access']
             auth = {'Authorization': f"Bearer {_session['token']}"}
