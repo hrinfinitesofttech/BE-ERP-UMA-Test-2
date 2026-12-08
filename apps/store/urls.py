@@ -1,5 +1,6 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
+from .packing import PackingViewSet
 from .views import (
     ItemCategoryViewSet,
     UOMMasterViewSet,
@@ -17,6 +18,7 @@ router.register(r'items', ItemMasterViewSet, basename='item')
 router.register(r'grns', GoodsReceiptNoteViewSet, basename='grn')
 router.register(r'issues', MaterialIssueViewSet, basename='material-issue')
 router.register(r'returns', MaterialReturnViewSet, basename='material-return')
+router.register(r'packings', PackingViewSet, basename='item-packing')
 router.register(r'scrap', ScrapEntryViewSet, basename='scrap')
 
 urlpatterns = [

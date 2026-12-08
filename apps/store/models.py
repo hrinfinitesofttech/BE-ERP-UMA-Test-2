@@ -342,3 +342,15 @@ class StockAdjustment(SoftDeleteModel):
     def __str__(self):
         return f"{self.adjustment_number}: {self.item_code} diff {self.difference_quantity}"
 
+
+class ItemPacking(models.Model):
+    """An item bought in packets but used by weight / length: 1 packet = pack_size of the item's stock unit.
+    `loose_quantity` is how much of the stock is in opened packets; the rest is sealed."""
+    item_code = models.CharField(max_length=64, unique=True)
+    pack_name = models.CharField(max_length=30, default='Packet')
+    pack_size = models.FloatField()
+    loose_quantity = models.FloatField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f'{self.item_code}: 1 {self.pack_name} = {self.pack_size:g}'

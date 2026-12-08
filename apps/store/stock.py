@@ -106,7 +106,7 @@ def _save_row(row, qty):
 
 @transaction.atomic
 def move(code, qty, txn_type, reference, warehouse_id='', warehouse_name='', name='', rate=0, date='', by='', item=None,
-         ledger_id=None):
+         ledger_id=None, sealed=False):
     """Add (qty > 0) or take out (qty < 0) stock of one item. Outward takes from the given warehouse first, then from
     the item's other warehouses; it is refused when the item does not have enough in total."""
     code = str(code or '').strip()
@@ -146,6 +146,8 @@ def move(code, qty, txn_type, reference, warehouse_id='', warehouse_name='', nam
         warehouse_id=wid or (rows[0].warehouse_id if rows else 'WH-001'),
         inward_quantity=qty if qty > 0 else 0, outward_quantity=-qty if qty < 0 else 0, closing_quantity=closing,
         unit_rate=unit, total_amount=abs(qty) * unit, performed_by=str(by or '')[:150])
+    from .packing import track
+    track(code, _f(qty), txn_type, sealed=sealed)
     return closing
 
 

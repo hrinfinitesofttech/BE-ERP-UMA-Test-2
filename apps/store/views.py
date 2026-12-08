@@ -762,6 +762,18 @@ class MaterialIssueViewSet(StockDocumentMixin, viewsets.ModelViewSet):
         return Response(MaterialIssueSerializer(issue).data, status=status.HTTP_201_CREATED)
 
 
+def _damaged_qty(line):
+    return max(0.0, STK._f(STK.line_value(line, 'damagedQuantity')))
+
+
+def _returned_qty(line):
+    """Everything that came back on this line: usable plus damaged."""
+    good = STK._f(STK.line_value(line, 'returnQuantity', 'returnQty'))
+    if STK.line_value(line, 'returnQuantity', 'returnQty') is None and not _damaged_qty(line):
+        good = STK._f(STK.line_value(line, 'quantity'))
+    return max(0.0, good) + _damaged_qty(line)
+
+
 class MaterialReturnViewSet(StockDocumentMixin, viewsets.ModelViewSet):
     stock_ref = 'return_number'
     stock_types = ('Material Return',)
@@ -832,13 +844,13 @@ class MaterialReturnViewSet(StockDocumentMixin, viewsets.ModelViewSet):
                 if isinstance(ln, dict):
                     c, _, _ = STK.resolve_code(ln)
                     if c:
-                        returned_by_code[c.lower()] = returned_by_code.get(c.lower(), 0) + STK._f(STK.line_value(ln, 'returnQuantity', 'returnQty', 'quantity'))
+                        returned_by_code[c.lower()] = returned_by_code.get(c.lower(), 0) + _returned_qty(ln)
         asked = {}
         for itm in (data.get('items') or []):
             if not isinstance(itm, dict):
                 continue
             c, name, _ = STK.resolve_code(itm)
-            q = STK._f(STK.line_value(itm, 'returnQuantity', 'returnQty', 'quantity'))
+            q = _returned_qty(_both_cases(itm))
             if q <= 0:
                 continue
             if not c or c.lower() not in issued_by_code:
@@ -862,12 +874,23 @@ class MaterialReturnViewSet(StockDocumentMixin, viewsets.ModelViewSet):
             if not isinstance(itm, dict):
                 continue
             itm = _both_cases(itm)
-            qty = STK._f(STK.line_value(itm, 'returnQuantity', 'returnQty', 'quantity'))
+            qty = _returned_qty(itm) - _damaged_qty(itm)
             code, name, item = STK.resolve_code(itm)
+            damaged = _damaged_qty(itm)
+            if damaged > 0 and code:
+                number = f'SCR-{ret.return_number}-{code}'[:64]
+                if not ScrapEntry.all_objects.filter(Q(id=number) | Q(scrap_number=number)).exists():
+                    ScrapEntry.objects.create(
+                        id=number, scrap_number=number, date=ret.return_date, source='Material Return',
+                        source_reference=ret.return_number, item_code=code, item_name=name or '', quantity=damaged,
+                        uom=getattr(item, 'uom', '') or 'Kg', job_id=ret.job_number,
+                        estimated_value=damaged * (getattr(item, 'unit_cost', 0) or 0),
+                        reason='Returned damaged / not usable', created_by=ret.received_by)
+            sealed = str(STK.line_value(itm, 'packingStatus') or '').lower() == 'sealed'
             if qty > 0 and code:
                 STK.move(code, qty, 'Material Return', ret.return_number, warehouse_id=ret.warehouse_id, name=name,
                          rate=STK.line_value(itm, 'unitPrice', 'unitRate', 'standardCost'), date=ret.return_date,
-                         by=ret.returned_by, item=item)
+                         by=ret.returned_by, item=item, sealed=sealed)
 
         return Response(MaterialReturnSerializer(ret).data, status=status.HTTP_201_CREATED)
 
