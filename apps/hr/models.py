@@ -733,3 +733,7 @@ class FullFinalSettlement(models.Model):
 
     class Meta:
         ordering = ['-created_at', '-id']
+
+
+# Daily-wage salary sheet
+from .wage_models import WageAdvance, WagePayment, WageProfile, WageSettings  # noqa: E402,F401

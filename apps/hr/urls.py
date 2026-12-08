@@ -14,6 +14,7 @@ from .views import (
     PunchMachineConfigViewSet, PunchLogViewSet, PunchMachineSyncView, PunchMachineAutoSyncView,
     BiometricEmployeeMappingViewSet,
 )
+from . import wage_sheet
 from .letter_views import CompanyPolicyView, HRLetterViewSet
 from .record_views import FullFinalSettlementViewSet, ShiftRosterViewSet
 
@@ -53,5 +54,14 @@ urlpatterns = [
     path('punch-machine/sync/', PunchMachineSyncView.as_view(), name='punch-machine-sync'),
     path('punch-machine/auto-sync/', PunchMachineAutoSyncView.as_view(), name='punch-machine-auto-sync'),
     path('company-policy/', CompanyPolicyView.as_view(), name='company-policy'),
+    path('wage-sheet/', wage_sheet.Sheet.as_view(), name='wage-sheet'),
+    path('wage-sheet/employee/<str:employee_id>/', wage_sheet.EmployeeMonth.as_view(), name='wage-sheet-employee'),
+    path('wage-sheet/rates/', wage_sheet.Rates.as_view(), name='wage-sheet-rates'),
+    path('wage-sheet/advances/', wage_sheet.Advances.as_view(), name='wage-sheet-advances'),
+    path('wage-sheet/advances/<int:pk>/', wage_sheet.AdvanceDetail.as_view(), name='wage-sheet-advance'),
+    path('wage-sheet/pay/', wage_sheet.Pay.as_view(), name='wage-sheet-pay'),
+    path('wage-sheet/unpay/', wage_sheet.Unpay.as_view(), name='wage-sheet-unpay'),
+    path('wage-sheet/correct-day/', wage_sheet.CorrectDay.as_view(), name='wage-sheet-correct-day'),
+    path('wage-sheet/settings/', wage_sheet.Settings.as_view(), name='wage-sheet-settings'),
     path('', include(router.urls)),
 ]
