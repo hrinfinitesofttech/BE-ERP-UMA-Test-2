@@ -1217,7 +1217,8 @@ class QuotationSerializer(UniversalModelSerializerMixin, serializers.ModelSerial
         rep['machineProduct'] = machine_prod
         rep['salesPersonId'] = instance.sales_person_id
         rep['salesPersonName'] = instance.sales_person_name
-        rep['revisions'] = revs
+        from .quotation_approval import show_approvals
+        rep['revisions'] = show_approvals(instance, revs)
         rep['items'] = items
         rep['subtotal'] = subtotal
         rep['taxAmount'] = tax_amount

@@ -425,3 +425,16 @@ class ExhibitionExpense(models.Model):
 
     class Meta:
         ordering = ['-date', '-id']
+
+
+class QuotationApproval(models.Model):
+    """Who approved which revision, and exactly what was approved. Only the approve actions write here, so an
+    approval cannot be typed into a quotation, and it stops counting as soon as prices or terms change."""
+    quotation_id = models.CharField(max_length=64, db_index=True)
+    revision = models.CharField(max_length=30)
+    fingerprint = models.CharField(max_length=64)
+    approved_by = models.CharField(max_length=150)
+    approved_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('quotation_id', 'revision')]

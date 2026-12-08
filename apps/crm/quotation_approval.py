@@ -1,0 +1,87 @@
+"""A quotation may be sent to the customer only after the sales manager (or an admin) has approved that revision."""
+import hashlib
+import json
+
+from apps.core.keys import both_cases
+
+from .models import QuotationApproval
+
+NOT_APPROVED = ('This quotation is not approved yet. Ask the CRM & Sales manager to approve it; '
+                'after that it can be sent to the customer.')
+
+
+def can_approve(user):
+    if not user or not user.is_authenticated:
+        return False
+    role_type = (getattr(user, 'role_type', '') or '').lower()
+    if user.is_superuser or role_type in ('super_admin', 'admin'):
+        return True
+    department = (getattr(user, 'department_name', '') or '').lower()
+    role = (getattr(user, 'role_name', '') or '').lower()
+    in_sales = any(word in department for word in ('crm', 'sales', 'management'))
+    is_manager = role_type == 'department_manager' or any(word in role for word in ('manager', 'head', 'director'))
+    return in_sales and is_manager
+
+
+def approver_name(user):
+    return user.get_full_name() or user.get_username()
+
+
+def _number(value):
+    try:
+        return round(float(value or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fingerprint(revision):
+    rev = both_cases(revision or {})
+    items = [[str(i.get('productName') or ''), str(i.get('description') or ''), str(i.get('unit') or ''),
+              _number(i.get('quantity')), _number(i.get('rate')), _number(i.get('discountPercent')),
+              _number(i.get('taxPercent'))] for i in (rev.get('items') or [])]
+    terms = str(rev.get('termsAndConditions') or '').strip()
+    return hashlib.sha256(json.dumps([items, terms]).encode()).hexdigest()
+
+
+def number_of(revision):
+    return str(revision.get('revisionNumber') or revision.get('revision_number') or 'Rev-00')
+
+
+def find_revision(quotation, revision_number=None):
+    revisions = [r for r in (quotation.revisions or []) if isinstance(r, dict)]
+    wanted = str(revision_number or quotation.current_revision or '').lower()
+    for rev in revisions:
+        if number_of(rev).lower() == wanted:
+            return rev
+    return revisions[-1] if revisions else None
+
+
+def approval_of(quotation, revision):
+    """The valid approval of this revision, or None."""
+    if revision is None:
+        return None
+    record = QuotationApproval.objects.filter(quotation_id=quotation.id, revision=number_of(revision)).first()
+    return record if record and record.fingerprint == fingerprint(revision) else None
+
+
+def record_approval(quotation, revision, user):
+    return QuotationApproval.objects.update_or_create(
+        quotation_id=quotation.id, revision=number_of(revision),
+        defaults={'fingerprint': fingerprint(revision), 'approved_by': approver_name(user)})[0]
+
+
+def show_approvals(quotation, revisions):
+    """What the screens are told: approvedBy comes only from a valid approval record."""
+    records = {r.revision: r for r in QuotationApproval.objects.filter(quotation_id=quotation.id)}
+    out = []
+    for rev in revisions:
+        if not isinstance(rev, dict):
+            out.append(rev)
+            continue
+        rev = {k: v for k, v in rev.items() if k not in ('approvedBy', 'approved_by', 'approvedAt', 'approved_at')}
+        record = records.get(number_of(rev))
+        if record and record.fingerprint == fingerprint(rev):
+            rev['approvedBy'] = record.approved_by
+            rev['approvedAt'] = record.approved_at.isoformat()
+        out.append(rev)
+    return out

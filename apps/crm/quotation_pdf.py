@@ -2,6 +2,10 @@ import io
 import json
 import os
 import re
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.units import mm
@@ -99,13 +103,50 @@ class NumberedCanvas(canvas.Canvas):
         self.restoreState()
 
 
+def _rupee_prefix():
+    """The built-in PDF fonts have no rupee sign, so borrow it from a system font when there is one."""
+    for path in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 'C:/Windows/Fonts/arial.ttf',
+                 '/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf'):
+        if os.path.exists(path):
+            try:
+                pdfmetrics.registerFont(TTFont('Rupee', path))
+                return '<font name="Rupee">\u20b9</font>'
+            except Exception:
+                continue
+    return 'Rs. '
+
+
+RUPEE = _rupee_prefix()
+
+
 def format_inr(val):
-    """Safely format float into INR currency format."""
+    """Same as the screen: rupee sign, Indian grouping (1,50,000), no paise."""
     try:
-        f = float(val or 0)
-        return f"INR {f:,.2f}"
+        number = int(Decimal(str(val or 0)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    except (ValueError, TypeError, ArithmeticError):
+        number = 0
+    digits, sign = str(abs(number)), '-' if number < 0 else ''
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while head:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return f"{sign}{RUPEE}{','.join(groups + [tail])}"
+
+
+def format_day(value):
+    """2026-12-07 -> 07 Dec 2026, like the screen. Anything else is left as it is."""
+    try:
+        return datetime.strptime(str(value)[:10], '%Y-%m-%d').strftime('%d %b %Y')
+    except ValueError:
+        return value
+
+
+def format_qty(value):
+    try:
+        return f"{float(value):g}"
     except (ValueError, TypeError):
-        return "INR 0.00"
+        return value
 
 
 def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> bytes:
@@ -453,8 +494,8 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         Spacer(1, 1 * mm),
         Paragraph(f"<b>Quotation No:</b> {quotation_number}", styles['DocMeta']),
         Paragraph(f"<b>Revision:</b> {cur_rev_num}", styles['DocMeta']),
-        Paragraph(f"<b>Date:</b> {rev_date or 'Today'}", styles['DocMeta']),
-        Paragraph(f"<b>Valid Until:</b> {valid_until}", styles['DocMeta']),
+        Paragraph(f"<b>Date:</b> {format_day(rev_date) if rev_date else 'Today'}", styles['DocMeta']),
+        Paragraph(f"<b>Valid Until:</b> {format_day(valid_until)}", styles['DocMeta']),
     ]
 
     header_table = Table(
@@ -613,10 +654,10 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         table_data.append([
             Paragraph(str(idx), styles['TableCellCenter']),
             desc_flowables,
-            Paragraph(f"{qty} {unit}", styles['TableCellCenter']),
-            Paragraph(f"INR {rate:,.2f}", styles['TableCellRight']),
+            Paragraph(f"{format_qty(qty)} {unit}", styles['TableCellCenter']),
+            Paragraph(format_inr(rate), styles['TableCellRight']),
             Paragraph(f"{tax_pct:.0f}%", styles['TableCellCenter']),
-            Paragraph(f"INR {amt:,.2f}", styles['TableCellRight']),
+            Paragraph(format_inr(amt), styles['TableCellRight']),
         ])
 
     # Subtotal row

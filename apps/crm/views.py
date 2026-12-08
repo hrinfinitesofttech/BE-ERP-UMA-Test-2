@@ -30,6 +30,8 @@ from .models import (
     SalesOrder,
     Activity,
 )
+from .quotation_approval import NOT_APPROVED, approval_of, approver_name, can_approve, find_revision, record_approval
+from apps.core.approval_security import get_current_user_info
 from .serializers import (
     LeadSerializer,
     CustomerSerializer,
@@ -1581,21 +1583,14 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         quotation = self.get_object()
         
-        # 1. Authorization check
-        allowed, err_resp, user_info = validate_approval_permission(
-            request,
-            allowed_departments=['Sales', 'Commercial', 'Marketing', 'Management'],
-            allowed_roles=['Sales Manager', 'Manager', 'Director', 'Admin']
-        )
-        if not allowed:
-            return err_resp
+        if not can_approve(request.user):
+            return Response({'error': 'Only the CRM & Sales manager or an admin can approve a quotation.'}, status=status.HTTP_403_FORBIDDEN)
+        revision = find_revision(quotation)
+        if approval_of(quotation, revision):
+            return Response({'error': 'Quotation is already approved.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Transition guard
-        valid_trans, trans_resp = validate_approval_transition(quotation.status, 'approve')
-        if not valid_trans:
-            return trans_resp
-
-        approver = user_info['name'] or request.data.get('approvedBy') or request.data.get('approved_by') or 'Admin User'
+        user_info = get_current_user_info(request)
+        approver = approver_name(request.user)
         comment = request.data.get('comment') or request.data.get('approvalNotes') or 'Approved'
 
         quotation.status = 'approved'
@@ -1610,6 +1605,8 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             revisions[-1]['approvalComment'] = comment
         quotation.revisions = revisions
         quotation.save(update_fields=['status', 'approved_by', 'approved_at', 'revisions'])
+        if revisions:
+            record_approval(quotation, revisions[-1], request.user)
 
         log_approval_audit(user_info, 'APPROVE', 'CRM', 'Quotation', quotation.id, comment)
         return Response(QuotationSerializer(quotation).data, status=status.HTTP_200_OK)
@@ -1665,24 +1662,23 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 bool(request.data.get('_test_user') if isinstance(request.data, dict) else None)
             ))
         )
-        if new_status.lower() in ['approved', 'rejected'] and has_auth_context:
-            allowed, err_resp, user_info = validate_approval_permission(
-                request,
-                allowed_departments=['Sales', 'Commercial', 'Marketing', 'Management'],
-                allowed_roles=['Sales Manager', 'Manager', 'Director', 'Admin']
-            )
-            if not allowed:
-                return err_resp
+        revision = find_revision(quotation, revision_no)
+        if new_status.lower() in ['approved', 'rejected'] and not can_approve(request.user):
+            return Response({'error': 'Only the CRM & Sales manager or an admin can approve or reject a quotation.'}, status=status.HTTP_403_FORBIDDEN)
+        if new_status.lower() == 'sent' and not can_approve(request.user) and not approval_of(quotation, revision):
+            return Response({'error': NOT_APPROVED}, status=status.HTTP_403_FORBIDDEN)
 
         # Apply state machine guards
         if new_status.lower() == 'approved':
-            if quotation.status.lower() == 'approved':
+            if approval_of(quotation, revision):
                 return Response({'error': 'Quotation is already approved.'}, status=status.HTTP_400_BAD_REQUEST)
             if quotation.status.lower() == 'rejected':
                 return Response({'error': 'Cannot approve a rejected quotation. Submit a new revision first.'}, status=status.HTTP_400_BAD_REQUEST)
-            quotation.approved_by = request.data.get('approvedBy') or request.data.get('approverName') or user_info.get('name') or 'Admin'
+            quotation.approved_by = approver_name(request.user)
             from django.utils import timezone
             quotation.approved_at = timezone.now()
+            if revision is not None:
+                record_approval(quotation, revision, request.user)
         elif new_status.lower() == 'rejected':
             if quotation.status.lower() == 'rejected':
                 return Response({'error': 'Quotation is already rejected.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1717,6 +1713,13 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         logger = logging.getLogger(__name__)
 
         quotation = Quotation.objects.filter(models.Q(id=pk) | models.Q(quotation_number=pk)).first()
+        if not can_approve(request.user):
+            wanted = (request.data.get('quotation') or {}).get('current_revision') or (request.data.get('quotation') or {}).get('currentRevision')
+            if not quotation or not approval_of(quotation, find_revision(quotation, wanted)):
+                return Response({'success': False, 'error': NOT_APPROVED}, status=status.HTTP_403_FORBIDDEN)
+            # send exactly what was approved: ignore any quotation content in the request
+            request._full_data = {'recipientEmail': request.data.get('recipientEmail') or request.data.get('recipient_email'),
+                                  'quotation': {'currentRevision': wanted or quotation.current_revision}}
         if not quotation:
             quo_payload = request.data.get('quotation') or {}
             c_name = quo_payload.get('customerName') or quo_payload.get('customer_name') or request.data.get('customerName') or 'Valued Customer'
@@ -2329,6 +2332,10 @@ Web: www.umatechnofab.com
         payload = request.data if request.method == 'POST' else {}
 
         target_rev = request.query_params.get('revision') or payload.get('currentRevision')
+        if not can_approve(request.user):
+            if not quotation or not approval_of(quotation, find_revision(quotation, target_rev)):
+                return Response({'error': NOT_APPROVED}, status=status.HTTP_403_FORBIDDEN)
+            payload = {}
         active_rev = None
         if quotation and quotation.revisions:
             revs = quotation.revisions
