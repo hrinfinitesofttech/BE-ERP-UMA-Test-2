@@ -308,6 +308,8 @@ def _apply(start, end, inout, punches, clean):
         first, last = _time(row.get('INTime')), _time(row.get('OUTTime'))
         if not first and not last:
             times = sorted(set(raw_days.get((code, day), [])))
+            if day < today and times and times[-1] < '05:00':
+                times = []  # a night-shift OUT after midnight is not attendance on the new day
             first, last = (times[0], times[-1] if len(times) > 1 else '') if times else ('', '')
         existing = records.get((user.id, day))
         if not first and not last:
@@ -336,13 +338,19 @@ def _apply(start, end, inout, punches, clean):
 
     removed_logs = removed_days = 0
     if clean and raw:  # an empty answer from the machine must never wipe saved data
-        stale = [log.pk for key, log in known.items() if key not in raw]
+        # People who have left are deleted from the machine, and it then returns nothing about them:
+        # that is not proof their past punches are wrong, so only touch people the machine still knows.
+        still_there = {str(row.get('Empcode') or '').strip() for row in inout} | {code for code, _ in raw}
+        stale = [log.pk for key, log in known.items() if key not in raw and (key[0] in still_there or not key[0].isdigit())]
+        their_ids = {directory.cache[c].id for c in still_there if directory.cache.get(c)}
         removed_logs = len(stale)
         for i in range(0, len(stale), 500):
             PunchLog.objects.filter(pk__in=stale[i:i + 500]).delete()
         on_machine = {(directory.cache[code].id, day) for code, day in raw_days if directory.cache.get(code)}
         for record in AttendanceRecord.objects.filter(date__gte=start, date__lte=end, source__in=MACHINE_SOURCES):
-            if (record.employee_id, record.date) not in on_machine and not _hand_corrected(record):
+            # rows written by the old code (another source name) were invented; ours for a former employee are real
+            ours_for_someone_gone = record.source == SOURCE and record.employee_id not in their_ids
+            if (record.employee_id, record.date) not in on_machine and not ours_for_someone_gone and not _hand_corrected(record):
                 record.delete()
                 removed_days += 1
 

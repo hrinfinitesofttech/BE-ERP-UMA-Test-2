@@ -87,6 +87,18 @@ class PunchSyncTests(TestCase):
         self.assertEqual((res['removed_logs'], res['removed_attendance']), (1, 1))
         self.assertTrue(AttendanceRecord.objects.filter(employee_id='EMP-0001').exists())
 
+    def test_clean_keeps_history_of_someone_removed_from_the_machine(self):
+        gone = User.objects.create(id='EMP-246', username='gone')
+        AttendanceRecord.objects.create(employee_id=gone.id, employee_name='x', department='', date=DAY,
+                                        check_in='08:28', check_out='19:30', source=punch_sync.SOURCE)
+        PunchLog.objects.create(emp_code='246', punch_datetime=punch_sync._punch_datetime('05/11/2026 08:28'))
+        res = self.apply([row('0001', '08:40', '17:00')], [punch('0001', '08:40')], clean=True)
+        self.assertEqual((res['removed_logs'], res['removed_attendance']), (0, 0))
+
+    def test_night_out_punch_is_not_a_new_day_of_attendance(self):
+        self.apply([row('0001', '--:--', '--:--')], [punch('0001', '00:30')])
+        self.assertFalse(AttendanceRecord.objects.exists())
+
     def test_dry_run_saves_nothing(self):
         res = self.apply([row('0001', '08:40', '17:00')], [punch('0001', '08:40')], dry_run=True)
         self.assertEqual(res['attendance_processed'], 1)
