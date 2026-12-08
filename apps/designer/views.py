@@ -1,3 +1,5 @@
+from rest_framework.parsers import MultiPartParser
+from . import bom_excel
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from datetime import datetime
 from django.db import models, connection
@@ -716,6 +718,17 @@ class BOMHeaderViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = BOMHeader.objects.all().order_by('-created_at', '-id')
     serializer_class = BOMHeaderSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    @action(detail=False, methods=['post'], url_path='parse-excel', parser_classes=[MultiPartParser])
+    def parse_excel(self, request):
+        """Material lines of an uploaded Excel / CSV job card, for the New BOM form. Saves nothing."""
+        upload = request.FILES.get('file')
+        if not upload:
+            return Response({'error': 'Choose the Excel file.'}, status=400)
+        try:
+            return Response(bom_excel.parse(upload))
+        except bom_excel.BOMFileError as e:
+            return Response({'error': str(e)}, status=400)
 
     def get_queryset(self):
         return BOMHeader.objects.all().order_by('-created_at', '-id')
