@@ -2,7 +2,7 @@ from rest_framework.parsers import MultiPartParser
 from . import bom_excel
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from datetime import datetime
-from django.db import models, connection
+from django.db import models, connection, transaction
 from django.db.models import Q
 from rest_framework import viewsets, permissions, status
 from rest_framework.response import Response
@@ -186,6 +186,7 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             raise Http404(f"Design Job '{pk}' not found")
         return obj
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         from urllib.parse import unquote
         pk = unquote(str(self.kwargs.get('pk'))) if self.kwargs.get('pk') else self.kwargs.get('pk')
@@ -247,6 +248,8 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         safe, err_resp = validate_edit_safety(job, data)
         if not safe:
+            # A refused edit must not leave behind the placeholder job made above
+            transaction.set_rollback(True)
             return err_resp
 
         job.save()
