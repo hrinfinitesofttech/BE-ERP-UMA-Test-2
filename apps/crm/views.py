@@ -1141,6 +1141,12 @@ class FollowUpViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             data['next_follow_up_date'] = data['nextFollowUpDate']
         if 'completedNotes' in data and not data.get('completed_notes'):
             data['completed_notes'] = data['completedNotes']
+        # The browser proposes a number; if it is already taken (even by a deleted row) give the next free one
+        if FollowUp.all_objects.filter(Q(id=data.get('id')) | Q(follow_up_no=data.get('follow_up_no'))).exists():
+            n = FollowUp.all_objects.count() + 1
+            while FollowUp.all_objects.filter(Q(id=f"FLW-2026-{n:04d}") | Q(follow_up_no=f"FLW-2026-{n:04d}")).exists():
+                n += 1
+            data['id'] = data['follow_up_no'] = f"FLW-2026-{n:04d}"
         serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
