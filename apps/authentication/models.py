@@ -67,6 +67,8 @@ class User(AbstractUser):
     emergency_contact = models.CharField(max_length=100, blank=True, default='')
     last_login_str = models.CharField(max_length=60, blank=True, default='')
     is_family_member = models.BooleanField(default=False)
+    # Listed on Users & Employees: people who actually use the ERP with their own login
+    erp_login = models.BooleanField(default=False)
     profile_photo = models.CharField(max_length=255, blank=True, default='')
     bank_name = models.CharField(max_length=150, blank=True, default='')
     bank_account_no = models.CharField(max_length=50, blank=True, default='')

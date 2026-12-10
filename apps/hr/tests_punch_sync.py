@@ -136,7 +136,7 @@ class PunchSyncTests(TestCase):
         rows = [row('0001', '08:40', '--:--', DateString=today.strftime('%d/%m/%Y')),
                 row('0002', '--:--', '--:--', name='B', Status='A', DateString=today.strftime('%d/%m/%Y'))]
         before = client.get('/api/attendance-records/daily-sheet/', {'date': today.isoformat()}).json()
-        self.assertEqual(before['totalEmployees'], 2)  # no machine list yet: everybody
+        self.assertEqual(before['totalEmployees'], 1)  # no machine list yet: everybody except company admins
         punch_sync.apply(self.config, today, today, rows, [])
         sheet = client.get('/api/attendance-records/daily-sheet/', {'date': today.isoformat()}).json()
         self.assertEqual(sorted(e['employeeId'] for e in sheet['employees']), ['EMP-0001', 'EMP-0002'])

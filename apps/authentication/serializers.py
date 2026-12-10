@@ -49,6 +49,7 @@ class UserSerializer(serializers.ModelSerializer):
             'previous_department_name',
             'last_login_str',
             'is_family_member',
+            'erp_login',
             'profile_photo',
             'bank_name',
             'bank_account_no',
@@ -149,6 +150,7 @@ class UserSerializer(serializers.ModelSerializer):
             'canManageAttendance': 'can_manage_attendance',
             'canExportData': 'can_export_data',
             'isFamilyMember': 'is_family_member',
+            'erpLogin': 'erp_login',
             'departmentId': 'department_id',
             'departmentName': 'department_name',
             'joiningDate': 'joining_date',
@@ -220,6 +222,7 @@ class UserSerializer(serializers.ModelSerializer):
         ret['joiningDate'] = ret.get('joining_date') or ''
         ret['employmentType'] = ret.get('employment_type') or 'full_time'
         ret['isFamilyMember'] = bool(ret.get('is_family_member', False))
+        ret['erpLogin'] = bool(ret.get('erp_login', False))
         ret['explicitRestrictions'] = ret.get('explicit_restrictions') or []
         ret['explicit_restrictions'] = ret.get('explicit_restrictions') or []
         ret['permissionsReviewRequired'] = bool(ret.get('permissions_review_required', False))

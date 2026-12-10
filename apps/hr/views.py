@@ -8,6 +8,7 @@ from django.db.models import Q
 from django.utils import timezone
 from apps.authentication.models import User
 from apps.core.rbac_permissions import (
+    company_admin_q, is_company_admin,
     is_super_admin,
     is_admin,
     is_department_manager,
@@ -91,7 +92,7 @@ def attendance_staff(attended_ids):
     Who an attendance sheet is about: the employees on the punch machine, plus anyone else who has attendance in the
     period. Accounts that are not on the machine are not "Absent". Until the machine list is known: all active users.
     """
-    users = User.objects.filter(is_active=True).order_by('id')
+    users = User.objects.filter(is_active=True).exclude(company_admin_q()).order_by('id')
     config = punch_sync.active_config()
     if not config or not config.machine_codes:
         return users
@@ -171,6 +172,9 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             else:
                 return Response({'error': 'Cannot punch in for another employee.'}, status=status.HTTP_403_FORBIDDEN)
 
+        if is_company_admin(User.objects.filter(id=emp_id).first()):
+            return Response({'success': False, 'error': 'Admin accounts do not punch in / out.'}, status=status.HTTP_400_BAD_REQUEST)
+
         today = date.today()
         now_dt = datetime.now()
         now_time = now_dt.strftime('%H:%M')
@@ -247,6 +251,9 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 emp_id = target_emp_id
             else:
                 return Response({'error': 'Cannot punch out for another employee.'}, status=status.HTTP_403_FORBIDDEN)
+
+        if is_company_admin(User.objects.filter(id=emp_id).first()):
+            return Response({'success': False, 'error': 'Admin accounts do not punch in / out.'}, status=status.HTTP_400_BAD_REQUEST)
 
         today = date.today()
         record = AttendanceRecord.objects.filter(employee_id=emp_id, date=today).first()

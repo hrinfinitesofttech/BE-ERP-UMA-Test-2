@@ -57,6 +57,15 @@ def is_admin(user):
     return getattr(user, 'role_type', '') in ('admin', 'super_admin')
 
 
+def company_admin_q():
+    """The company's own admins (directors/owners): not staff, so no attendance punching."""
+    return Q(is_superuser=True) | Q(role_type__in=['super_admin', 'admin']) | Q(is_family_member=True)
+
+
+def is_company_admin(user):
+    return bool(user and (user.is_superuser or user.is_family_member or user.role_type in ('super_admin', 'admin')))
+
+
 def is_department_manager(user):
     """
     Check if a user is a Department Manager, Admin, or Super Admin.
