@@ -363,6 +363,8 @@ api_router.register(r'ewaybills', EWayBillViewSet, basename='ewaybill')
 api_router.register(r'approvals', ApprovalItemViewSet, basename='approval')
 api_router.register(r'alerts', ERPAlertItemViewSet, basename='alert')
 
+from apps.core.approvals_inbox import ApprovalsInbox
+
 urlpatterns = [
     path('admin/', admin.site.urls),
 
@@ -390,6 +392,7 @@ urlpatterns = [
     path('api/design-files/<str:pk>/download/', design_files.DesignFileDownload.as_view(), name='api-design-file-download'),
     path('api/projects/', include('apps.projects.urls')),
 
+    path('api/approvals-inbox/', ApprovalsInbox.as_view()),
     path('api/', include(api_router.urls)),
 
     path('api/auth/', include('apps.authentication.urls')),

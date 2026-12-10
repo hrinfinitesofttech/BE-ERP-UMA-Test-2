@@ -1,0 +1,162 @@
+"""
+GET /api/approvals-inbox/ : everything that is waiting for THIS user's decision, from all modules.
+
+It only lists; accepting / rejecting still goes through each module's own endpoint, which applies its own checks.
+"""
+import logging
+
+from django.apps import apps as django_apps
+from rest_framework import permissions
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.core.rbac_permissions import is_admin, is_department_manager
+
+log = logging.getLogger(__name__)
+LIMIT = 50
+
+
+def model(label):
+    return django_apps.get_model(label)
+
+
+def item(kind, label, obj, ref, title, detail, by, at, approve, reject):
+    return {'key': f'{kind}-{obj.pk}', 'type': kind, 'label': label, 'ref': str(ref or ''), 'title': str(title or ''),
+            'detail': str(detail or ''), 'requested_by': str(by or ''), 'date': str(at or '')[:10],
+            'approve': approve, 'reject': reject}
+
+
+def team_ids(user):
+    """Employees of the manager's own department."""
+    name = (getattr(user, 'department_name', '') or '').strip()
+    if not name:
+        return []
+    users = model('authentication.User').objects.filter(department_name__iexact=name)
+    return [str(i) for i in users.values_list('id', flat=True)]
+
+
+def attendance_requests(user):
+    """Leave, missed punch, overtime ... : the admin sees all, a department head sees the own team."""
+    admin = is_admin(user)
+    manager = is_department_manager(user)
+    leaves = manager or getattr(user, 'can_approve_leaves', False)
+    attendance = manager or getattr(user, 'can_manage_attendance', False)
+    if not (admin or leaves or attendance):
+        return
+    team = None if admin else team_ids(user)
+    sources = [
+        (leaves, 'hr.LeaveRequest', 'leave', 'Leave', 'leave-requests', 'leave_number',
+         lambda r: (f'{r.leave_name}: {r.number_of_days} day(s)', f'{r.from_date} to {r.to_date} · {r.reason}')),
+        (manager, 'hr.WFHRequest', 'wfh', 'Work From Home', 'wfh-requests', 'wfh_number',
+         lambda r: (f'{r.number_of_days} day(s)', f'{r.from_date} to {r.to_date} · {r.reason}')),
+        (attendance, 'hr.MissedPunchRequest', 'missed-punch', 'Missed Punch', 'missed-punches', 'request_number',
+         lambda r: (f'Punch for {r.date}', r.reason)),
+        (attendance, 'hr.AttendanceRegularization', 'regularization', 'Attendance Correction', 'regularizations', 'regularization_no',
+         lambda r: (f'{r.date}: {r.original_status} → {r.requested_status}', r.reason)),
+        (attendance, 'hr.OvertimeRecord', 'overtime', 'Overtime', 'overtime-records', 'overtime_no',
+         lambda r: (f'{r.overtime_hours} hour(s) on {r.date}', r.reason)),
+        (attendance, 'hr.EarlyCheckoutRequest', 'early-checkout', 'Early Checkout', 'early-checkouts', 'request_number',
+         lambda r: (f'Early checkout on {r.date}', r.reason)),
+    ]
+    for allowed, label, kind, name, path, ref, describe in sources:
+        if not (admin or allowed):
+            continue
+        try:
+            rows = model(label).objects.filter(status__iexact='Pending')
+            if team is not None:
+                rows = rows.filter(employee_id__in=team)
+            # nobody decides their own request here
+            for r in rows.exclude(employee_id=str(user.id)).order_by('-pk')[:LIMIT]:
+                title, detail = describe(r)
+                yield item(kind, name, r, getattr(r, ref), f'{r.employee_name} — {title}', detail, r.employee_name,
+                           getattr(r, 'created_at', None) or getattr(r, 'date', None) or getattr(r, 'from_date', None),
+                           f'/{path}/{r.pk}/approve/', f'/{path}/{r.pk}/reject/')
+        except Exception:
+            log.exception('approvals inbox: %s', label)
+
+
+def nesting(user):
+    from apps.nesting.views import can_approve
+    if not can_approve(user):
+        return
+    for w in model('nesting.NestingWork').objects.filter(status='requested')[:LIMIT]:
+        yield item('nesting', 'Nesting Cutting', w, w.number, f'{w.task_name} × {w.quantity}',
+                   w.project_name or w.customer_name, w.requested_by, w.requested_at,
+                   f'/nesting/works/{w.pk}/accept/', f'/nesting/works/{w.pk}/reject/')
+
+
+def quotations(user):
+    from apps.crm.quotation_approval import can_approve
+    if not can_approve(user):
+        return
+    for q in model('crm.Quotation').objects.filter(status__in=['pending_approval', 'submitted']).order_by('-pk')[:LIMIT]:
+        yield item('quotation', 'Quotation', q, q.quotation_number, q.customer_name, f'₹ {q.grand_total or q.total_amount:,.0f}',
+                   q.sales_person_name, q.date, f'/quotations/{q.pk}/approve/', f'/quotations/{q.pk}/reject/')
+
+
+def purchase(user):
+    if not is_department_manager(user):
+        return
+    department = (getattr(user, 'department_name', '') or '').lower()
+    if is_admin(user) or any(w in department for w in ('purchase', 'store', 'production')):
+        for r in model('purchase.PurchaseRequisition').objects.filter(status__in=['pending_approval', 'submitted']).order_by('-pk')[:LIMIT]:
+            yield item('purchase-requisition', 'Purchase Requisition', r, r.pr_number, f'{r.department} — {r.job_number or r.pr_number}',
+                       f'Estimated ₹ {r.total_estimated_cost:,.0f} · needed by {r.required_by_date}', r.requested_by, r.request_date,
+                       f'/purchase-requisitions/{r.pk}/approve/', f'/purchase-requisitions/{r.pk}/reject/')
+    if is_admin(user) or 'purchase' in department:
+        for o in model('purchase.PurchaseOrder').objects.filter(status='pending_approval').order_by('-pk')[:LIMIT]:
+            yield item('purchase-order', 'Purchase Order', o, o.po_number, o.supplier_name, f'Job {o.job_number or "-"}',
+                       getattr(o, 'created_by', ''), o.date, f'/purchase-orders/{o.pk}/approve/', f'/purchase-orders/{o.pk}/reject/')
+
+
+def payments(user):
+    """Accounting maker-checker: listed only if this user may give the next approval."""
+    from apps.accounting import finance_posting as FP
+    sources = [
+        ('accounting.PaymentRequest', 'Pending', 'payment', 'Payment Request', 'payment-requests', 'request_no',
+         lambda r: (r.supplier_name or r.department, r.amount, r.requested_by, r.due_date)),
+        ('accounting.PartnerTransaction', 'Requested', 'partner', 'Partner Withdrawal', 'partner-transactions', 'txn_no',
+         lambda r: (str(r.partner), r.amount, r.created_by, r.txn_date)),
+    ]
+    for label, pending, kind, name, path, ref, describe in sources:
+        for r in model(label).objects.filter(status=pending).order_by('-pk')[:LIMIT]:
+            title, amount, by, at = describe(r)
+            _, problem = FP.add_approval(list(r.approvals or []), user, FP.approval_requirements(amount))
+            if not problem:
+                yield item(kind, name, r, getattr(r, ref), title, f'₹ {amount:,.0f}', by, at,
+                           f'/accounting/{path}/{r.pk}/approve/', f'/accounting/{path}/{r.pk}/reject/')
+
+
+def design(user):
+    department = (getattr(user, 'department_name', '') or '').lower()
+    if not (is_admin(user) or (is_department_manager(user) and 'design' in department)):
+        return
+    for j in model('designer.DesignJob').objects.filter(status__in=['submitted', 'under_review', 'pending_approval']).order_by('-pk')[:LIMIT]:
+        number = getattr(j, 'design_job_number', '') or j.pk
+        yield item('design', 'Design Approval', j, number, getattr(j, 'product_name', '') or number,
+                   getattr(j, 'job_number', ''), getattr(j, 'assigned_designer_name', ''), getattr(j, 'due_date', ''),
+                   f'/design-jobs/{j.pk}/approve/', f'/design-jobs/{j.pk}/reject/')
+
+
+def approval_center(user):
+    if not is_admin(user):
+        return
+    for a in model('integration.ApprovalItem').objects.filter(status__iexact='Pending').order_by('-pk')[:LIMIT]:
+        yield item('general', 'Approval', a, a.record_number, a.title, a.related_job_number, a.requester_name, a.request_date,
+                   f'/approvals/{a.pk}/approve/', f'/approvals/{a.pk}/reject/')
+
+
+class ApprovalsInbox(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        found = []
+        for source in (nesting, attendance_requests, quotations, purchase, payments, design, approval_center):
+            try:
+                found.extend(source(user))
+            except Exception:
+                log.exception('approvals inbox: %s', source.__name__)
+        approver = bool(is_department_manager(user) or getattr(user, 'can_approve_leaves', False)
+                        or getattr(user, 'can_manage_attendance', False))
+        return Response({'is_approver': approver or bool(found), 'items': found})
