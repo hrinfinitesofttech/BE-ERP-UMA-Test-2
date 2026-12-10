@@ -22,12 +22,14 @@ from .models import (
     Design3DModel,
     AssemblyDrawing,
     BOMHeader,
+    BOMTemplate,
     DesignRevisionLog,
     TechnicalDocumentItem,
     DesignTask,
 )
 from .serializers import (
     DesignJobSerializer,
+    BOMTemplateSerializer,
     CustomerRequirementSerializer,
     Drawing2DSerializer,
     Design3DModelSerializer,
@@ -1137,3 +1139,16 @@ class DesignTaskViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         self.perform_update(serializer)
         return Response(serializer.data)
 
+
+
+class BOMTemplateViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
+    """Default (ready made) BOMs."""
+    serializer_class = BOMTemplateSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return BOMTemplate.objects.all()
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        serializer.save(created_by=user.get_full_name() or user.username)

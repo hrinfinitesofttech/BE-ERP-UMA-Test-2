@@ -130,6 +130,8 @@ class ItemMasterSerializer(serializers.ModelSerializer):
             'current_stock',
             'status',
         ]
+        # HSN is optional on the item form
+        extra_kwargs = {'hsn_sac': {'allow_blank': True}}
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, 'copy') else dict(data)

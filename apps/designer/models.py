@@ -280,3 +280,20 @@ class DesignFile(models.Model):
     data = models.BinaryField()
     uploaded_by = models.CharField(max_length=150, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class BOMTemplate(SoftDeleteModel):
+    """A ready ("default") BOM of a standard machine: its lines are copied into a new project BOM."""
+    name = models.CharField(max_length=200)
+    machine_name = models.CharField(max_length=200, blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    items = models.JSONField(default=list, blank=True)
+    created_by = models.CharField(max_length=150, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name', 'id']
+
+    def __str__(self):
+        return self.name

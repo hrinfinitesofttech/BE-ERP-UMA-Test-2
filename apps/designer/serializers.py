@@ -6,6 +6,7 @@ from .models import (
     Design3DModel,
     AssemblyDrawing,
     BOMHeader,
+    BOMTemplate,
     DesignRevisionLog,
     TechnicalDocumentItem,
     DesignTask,
@@ -735,3 +736,15 @@ class DesignJobSerializer(serializers.ModelSerializer):
             'approvalNotes': ret.get('approval_notes', ''),
             'createdDate': ret.get('created_date', ''),
         }
+
+
+class BOMTemplateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BOMTemplate
+        fields = ['id', 'name', 'machine_name', 'description', 'items', 'created_by', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_by', 'created_at', 'updated_at']
+
+    def validate_items(self, value):
+        if not isinstance(value, list) or not value:
+            raise serializers.ValidationError('Add at least one material line.')
+        return value

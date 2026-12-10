@@ -7,6 +7,7 @@ from .views import (
     Design3DModelViewSet,
     AssemblyDrawingViewSet,
     BOMHeaderViewSet,
+    BOMTemplateViewSet,
     DesignRevisionLogViewSet,
     TechnicalDocumentItemViewSet,
     DesignTaskViewSet,
@@ -14,6 +15,7 @@ from .views import (
 
 router = DefaultRouter()
 router.register(r'jobs', DesignJobViewSet, basename='design-job')
+router.register(r'bom-templates', BOMTemplateViewSet, basename='bom-template')
 router.register(r'boms', BOMHeaderViewSet, basename='bom')
 router.register(r'requirements', CustomerRequirementViewSet, basename='designer-requirement')
 router.register(r'tasks', DesignTaskViewSet, basename='designer-task')
