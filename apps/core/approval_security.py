@@ -211,6 +211,7 @@ def validate_edit_safety(instance, request_data):
         'drawingFormat', 'drawing_format', 'fileSize', 'file_size',
         'fileUrl', 'file_url', 'attachments', 'completedDate', 'completed_date',
         'completedBy', 'completed_by',
+        'activeRevision', 'active_revision',   # a newer drawing may be attached to a completed design job
     }
     
     for key in request_data.keys():

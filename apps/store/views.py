@@ -450,6 +450,14 @@ class GoodsReceiptNoteViewSet(StockDocumentMixin, viewsets.ModelViewSet):
             if 'items' not in data or not data['items']:
                 data['items'] = []
 
+            # "Inspection required = Yes": the material waits for QC, whatever status the screen sent
+            if _needs_qc(data.get('inspection_required', data.get('inspectionRequired'))):
+                data['inspection_required'] = 'Yes'
+                data['status'] = 'Inspection Pending'
+                data['qc_status'] = 'Pending'
+            else:
+                data['inspection_required'] = 'No'
+
             serializer = self.get_serializer(data=data)
             serializer.is_valid(raise_exception=True)
             grn = serializer.save()
@@ -465,11 +473,20 @@ class GoodsReceiptNoteViewSet(StockDocumentMixin, viewsets.ModelViewSet):
     def inward(self, request, pk=None):
         """'Inward to stock' for a GRN that was waiting for inspection."""
         grn = self.get_object()
+        if _needs_qc(grn.inspection_required) and str(grn.status or '').strip().lower() in STK.PENDING_GRN:
+            return Response({'error': 'This GRN needs QC inspection. Stock is added when QC accepts the material.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if str(grn.status or '').strip().lower() == 'rejected':
+            return Response({'error': 'This GRN was rejected by QC.'}, status=status.HTTP_400_BAD_REQUEST)
         n = _grn_inward(grn, getattr(request.user, 'username', ''))
         if str(grn.status or '').strip().lower() in STK.PENDING_GRN:
             grn.status = 'Accepted'
             grn.save(update_fields=['status'])
         return Response({'grnNumber': grn.grn_number, 'linesAdded': n, 'status': grn.status})
+
+
+def _needs_qc(value):
+    return str(value or '').strip().lower() in ('yes', 'true', '1')
 
 
 def _grn_lines(grn):
@@ -482,6 +499,7 @@ def _grn_inward(grn, by='', accepted=None):
     """Put a GRN's accepted quantities into stock, once per item (a second call adds nothing).
     accepted: {item code (lower): qty} from a QC inspection, else the quantities on the GRN lines."""
     added = 0
+    lines = {}   # one posting per item: lines of the same item are added up
     for itm in _grn_lines(grn):
         code, name, item = STK.resolve_code(itm)
         if not code:
@@ -490,6 +508,12 @@ def _grn_inward(grn, by='', accepted=None):
             qty = accepted.get(code.lower(), accepted.get(str(STK.line_value(itm, 'itemCode') or '').lower(), 0))
         else:
             qty = STK._f(STK.line_value(itm, 'acceptedQuantity', 'acceptedQty', 'receivedQuantity', 'receivedQty', 'quantity'))
+        key = code.lower()
+        if key not in lines:
+            lines[key] = [itm, code, name, item, qty]
+        elif accepted is None:
+            lines[key][4] += qty
+    for itm, code, name, item, qty in lines.values():
         if qty <= 0 or STK.already_posted(grn.grn_number, code, ['GRN', 'QC Accepted']):
             continue
         rate = STK._f(STK.line_value(itm, 'unitPrice', 'unitRate', 'rate'))
@@ -539,10 +563,16 @@ def _update_po_receipt_status(grn):
 def _qc_to_stock(qc, by=''):
     """A passed / partly passed inspection puts the accepted quantity of its GRN into stock (once)."""
     result = str(qc.overall_result or '').strip().lower()
+    if qc.grn_number and result in ('fail', 'failed', 'rejected', 'reject'):
+        grn = GoodsReceiptNote.objects.filter(Q(grn_number=qc.grn_number) | Q(id=qc.grn_id or qc.grn_number)).first()
+        if grn and str(grn.status or '').strip().lower() in STK.PENDING_GRN:
+            grn.status, grn.qc_status = 'Rejected', 'Fail'
+            grn.save(update_fields=['status', 'qc_status'])
+        return
     if not qc.grn_number or result not in ('pass', 'passed', 'accepted', 'partial', 'partially accepted', 'conditional'):
         return
     grn = GoodsReceiptNote.objects.filter(Q(grn_number=qc.grn_number) | Q(id=qc.grn_id or qc.grn_number)).first()
-    if not grn:
+    if not grn or str(grn.status or '').strip().lower() == 'rejected':
         return
     accepted = {}
     for itm in (qc.items or []):
@@ -556,7 +586,8 @@ def _qc_to_stock(qc, by=''):
         _grn_inward(grn, by, accepted)
         if str(grn.status or '').strip().lower() in STK.PENDING_GRN:
             grn.status = 'Accepted' if result.startswith('pass') or result == 'accepted' else 'Partially Accepted'
-            grn.save(update_fields=['status'])
+            grn.qc_status = 'Pass'
+            grn.save(update_fields=['status', 'qc_status'])
 
 
 class QCInspectionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):

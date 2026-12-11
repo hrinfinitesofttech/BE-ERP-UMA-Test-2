@@ -83,6 +83,38 @@ class StockFlowTests(TestCase):
         self.c.post('/api/store/grns/GRN-DIR-1/inward/')
         self.assertEqual(self.stock('DIR-1'), 12)
 
+    def test_inspection_required_grn_waits_for_qc(self):
+        self.item('INS-1')
+        body = {'id': 'GRN-INS-1', 'grnNumber': 'GRN-INS-1', 'warehouseId': 'WH-001', 'status': 'Accepted',
+                'inspectionRequired': 'Yes', 'items': [{'itemCode': 'INS-1', 'receivedQuantity': 8, 'acceptedQuantity': 8}]}
+        r = self.c.post('/api/store/grns/', body, format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()['status'], 'Inspection Pending')
+        self.assertEqual(self.stock('INS-1'), 0)
+        self.assertEqual(self.c.post('/api/store/grns/GRN-INS-1/inward/').status_code, 400)
+        self.assertEqual(self.stock('INS-1'), 0)
+        r = self.c.post('/api/qc-inspections/', {'grnNumber': 'GRN-INS-1', 'overallResult': 'Pass',
+                                                 'items': [{'itemCode': 'INS-1', 'acceptedQuantity': 8}]}, format='json')
+        self.assertIn(r.status_code, (200, 201), r.content)
+        self.assertEqual(self.stock('INS-1'), 8)
+
+    def test_rejected_grn_never_adds_stock(self):
+        self.item('REJ-1')
+        self.c.post('/api/store/grns/', {'id': 'GRN-REJ-1', 'grnNumber': 'GRN-REJ-1', 'inspectionRequired': 'Yes',
+                                         'items': [{'itemCode': 'REJ-1', 'acceptedQuantity': 4}]}, format='json')
+        self.c.post('/api/qc-inspections/', {'grnNumber': 'GRN-REJ-1', 'overallResult': 'Fail',
+                                             'items': [{'itemCode': 'REJ-1', 'acceptedQuantity': 0, 'rejectedQuantity': 4}]}, format='json')
+        self.assertEqual(self.c.get('/api/store/grns/GRN-REJ-1/').json()['status'], 'Rejected')
+        self.assertEqual(self.c.post('/api/store/grns/GRN-REJ-1/inward/').status_code, 400)
+        self.assertEqual(self.stock('REJ-1'), 0)
+
+    def test_two_lines_of_one_item_are_both_counted(self):
+        self.item('TWO-1')
+        self.c.post('/api/store/grns/', {'id': 'GRN-TWO-1', 'grnNumber': 'GRN-TWO-1', 'inspectionRequired': 'No', 'status': 'Accepted',
+                                         'items': [{'itemCode': 'TWO-1', 'acceptedQuantity': 3}, {'itemCode': 'TWO-1', 'acceptedQuantity': 4}]},
+                    format='json')
+        self.assertEqual(self.stock('TWO-1'), 7)
+
     def test_return_transfer_adjustment(self):
         self.item('MOV-1', opening=100)
         self.issue('MI-5', 'MOV-1', 30)
