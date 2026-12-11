@@ -286,13 +286,15 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def directory(self, request):
         """Names to assign work to. Every signed-in user needs them, whatever their data scope, so only
-        name, department and designation are given: no username, contact, salary or other personal data."""
+        name, department, designation and whether any ERP access is set are given: no username, contact, salary
+        or other personal data."""
         people = User.objects.filter(is_active=True, deleted_at__isnull=True).exclude(status__iexact='inactive')
         return Response([{
             'id': str(u.id), 'name': u.get_full_name() or u.get_username(),
             'first_name': u.first_name, 'last_name': u.last_name,
             'department_id': u.department_id or '', 'department_name': u.department_name or '',
             'department': u.department_name or '', 'designation': u.designation or '', 'status': 'active',
+            'has_access': bool(is_super_admin(u) or (u.custom_permissions or {}).get('pages')),
         } for u in people.order_by('first_name', 'last_name')])
 
     def get_object(self):
