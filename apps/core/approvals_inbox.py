@@ -90,8 +90,10 @@ def nesting(user):
     for w in model('nesting.NestingWork').objects.filter(status='requested')[:LIMIT]:
         if not mine(user, find_user(w.requested_by_id, w.requested_by), default):
             continue
+        plates = ', '.join(f'{u.sheet.sheet_no} {u.sheet.material} {u.sheet.thickness_mm:g}mm × {u.quantity - u.returned_qty}'
+                           for u in w.uses.select_related('sheet') if u.quantity > u.returned_qty)
         yield item('nesting', 'Nesting Cutting', w, w.number, f'{w.task_name} × {w.quantity}',
-                   w.project_name or w.customer_name, w.requested_by, w.requested_at,
+                   ' · '.join(x for x in (w.project_name or w.customer_name, plates and f'Plate: {plates}') if x), w.requested_by, w.requested_at,
                    f'/nesting/works/{w.pk}/accept/', f'/nesting/works/{w.pk}/reject/')
 
 

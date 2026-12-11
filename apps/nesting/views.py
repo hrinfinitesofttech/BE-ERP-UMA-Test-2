@@ -1,4 +1,4 @@
-"""API under /api/nesting/ : cutting works and the nesting sheet store."""
+"""API under /api/nesting/ : designs to cut, cutting works and the nesting sheet store."""
 from datetime import datetime
 
 from django.db import transaction
@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from apps.core.approval_routes import approver_of, find_user, may_decide
 from apps.core.models import Notification
 from apps.core.rbac_permissions import is_admin
+from apps.designer.models import DesignJob
 
 from .models import NestingSheet, NestingWork, StockMovement, SheetUse
 
@@ -109,7 +110,7 @@ def use_row(u):
 def work_row(w):
     return {
         'id': w.id, 'number': w.number, 'project_type': w.project_type, 'project_id': w.project_id,
-        'project_name': w.project_name, 'customer_name': w.customer_name, 'task_name': w.task_name,
+        'design_job_id': w.design_job_id, 'project_name': w.project_name, 'customer_name': w.customer_name, 'task_name': w.task_name,
         'quantity': w.quantity, 'done_qty': w.done_qty, 'material_note': w.material_note,
         'required_date': w.required_date, 'remarks': w.remarks, 'status': w.status,
         'requested_by': w.requested_by, 'requested_at': w.requested_at, 'decided_by': w.decided_by,
@@ -122,6 +123,26 @@ def works():
     return NestingWork.objects.prefetch_related('uses__sheet', 'movements__sheet')
 
 
+def design_files(job):
+    """The files uploaded on a design job (the attachments, else the single drawing)."""
+    files = [{'name': a.get('name') or 'Drawing', 'url': a.get('url'), 'size': a.get('size') or ''}
+             for a in (job.attachments or []) if isinstance(a, dict) and a.get('url')]
+    if not files and job.file_url:
+        files = [{'name': job.drawing_file_name or 'Drawing', 'url': job.file_url, 'size': job.file_size}]
+    return files
+
+
+def designs():
+    """Only designs that have a file and were not turned down can be cut."""
+    jobs = DesignJob.objects.filter(deleted_at__isnull=True).exclude(status__in=['rejected', 'disapproved', 'cancelled'])
+    return [(job, files) for job in jobs.order_by('-updated_at') if (files := design_files(job))]
+
+
+def design_label(job):
+    return ' · '.join(x for x in (job.project_number or job.job_number or job.design_job_number,
+                                  job.product_name, job.customer_name) if x)
+
+
 class Base(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -131,9 +152,39 @@ class Base(APIView):
         return super().handle_exception(exc)
 
 
+class Designs(Base):
+    """The design department's uploads, waiting to be nested and cut."""
+
+    def get(self, request):
+        used = {}
+        for w in NestingWork.objects.exclude(design_job_id='').exclude(status=NestingWork.CANCELLED):
+            used.setdefault(w.design_job_id, []).append(
+                {'id': w.id, 'number': w.number, 'status': w.status, 'task_name': w.task_name,
+                 'quantity': w.quantity, 'done_qty': w.done_qty})
+        return Response({'items': [{
+            'id': job.id, 'design_job_number': job.design_job_number, 'project_id': job.project_id,
+            'project_number': job.project_number, 'job_number': job.job_number, 'product_name': job.product_name,
+            'customer_name': job.customer_name, 'quantity': job.quantity, 'delivery_date': job.delivery_date,
+            'status': job.status, 'drawing_title': job.drawing_title, 'revision': job.active_revision,
+            'remarks': job.remarks, 'designer': job.assigned_designer, 'label': design_label(job),
+            'files': files, 'works': used.get(job.id, []),
+        } for job, files in designs()]})
+
+
 class Works(Base):
     def get(self, request):
-        return Response({'can_approve': can_approve(request.user), 'items': [work_row(w) for w in works()]})
+        user = request.user
+        default = can_approve(user)
+        items = []
+        for w in works():
+            row = work_row(w)
+            if w.status == NestingWork.REQUESTED:
+                requester = find_user(w.requested_by_id, w.requested_by)
+                approver = approver_of(requester)
+                row['can_decide'] = may_decide(user, requester, default)
+                row['approver_name'] = name_of(approver) if approver else ''
+            items.append(row)
+        return Response({'can_approve': default, 'items': items})
 
     def post(self, request):
         d = request.data
@@ -145,23 +196,25 @@ class Works(Base):
             raise Refused('Enter what has to be cut.')
         project = text(d, 'project_name', 'projectName')
         customer = text(d, 'customer_name', 'customerName', limit=200)
-        if kind == 'internal' and not project:
-            raise Refused('Select or enter the project.')
+        project_id, design_id = text(d, 'project_id', 'projectId', limit=64), ''
+        if kind == 'internal':
+            design_id = text(d, 'design_job_id', 'designJobId', limit=64)
+            job = next((j for j, _ in designs() if j.id == design_id), None)
+            if not job:
+                raise Refused('Select a project whose design is uploaded.')
+            project, project_id, customer = design_label(job)[:255], job.project_id, job.customer_name[:200]
         if kind == 'external' and not customer:
             raise Refused('Enter the customer name.')
         work = NestingWork.objects.create(
-            project_type=kind, project_id=text(d, 'project_id', 'projectId', limit=64), project_name=project,
+            project_type=kind, project_id=project_id, design_job_id=design_id, project_name=project,
             customer_name=customer, task_name=task, quantity=whole(d, 'Quantity', 'quantity', minimum=1),
             material_note=text(d, 'material_note', 'materialNote'), required_date=day(d, 'required_date', 'requiredDate'),
             remarks=text(d, 'remarks', limit=2000), requested_by=name_of(request.user), requested_by_id=str(request.user.id))
-        notify('projects', 'Cutting work needs your approval',
-               f'{work.requested_by}: {work.number} {work.task_name} x {work.quantity} ({project or customer}).',
-               '/nesting', 'approval_request', 'high')
         return Response(work_row(work), status=201)
 
 
 class WorkAction(Base):
-    """accept / reject / cancel / take (sheets) / done."""
+    """take (plates) / submit (for approval) / accept / reject / change (plate) / done / cancel."""
 
     @transaction.atomic
     def post(self, request, pk, action):
@@ -170,7 +223,28 @@ class WorkAction(Base):
             raise Refused('This work does not exist.', 404)
         user, who, d = request.user, name_of(request.user), request.data
 
-        if action in ('accept', 'reject'):
+        before_approval = (NestingWork.PLANNING, NestingWork.REJECTED)
+        approved = (NestingWork.ACCEPTED, NestingWork.CUTTING)
+        plates_out = any(u.quantity > u.returned_qty for u in work.uses.all())
+
+        if action == 'submit':
+            if work.status not in before_approval:
+                raise Refused('This work is already sent for approval.')
+            if not plates_out:
+                raise Refused('Take the plate from the Sheet Store first.')
+            work.status, work.reject_reason = NestingWork.REQUESTED, ''
+            work.decided_by, work.decided_at = '', None
+            work.requested_by, work.requested_by_id = who, str(user.id)
+            notify('projects', 'Plate cutting needs your approval',
+                   f'{who}: {work.number} {work.task_name} x {work.quantity} ({work.project_name or work.customer_name}).',
+                   '/nesting', 'approval_request', 'high')
+
+        elif action == 'change':
+            if work.status not in approved:
+                raise Refused('The plate can be changed here only after approval and before cutting is finished.')
+            work.status, work.decided_by, work.decided_at = NestingWork.PLANNING, '', None
+
+        elif action in ('accept', 'reject'):
             requester = find_user(work.requested_by_id, work.requested_by)
             if not may_decide(user, requester, can_approve(user)):
                 approver = approver_of(requester)
@@ -187,16 +261,19 @@ class WorkAction(Base):
             notify('nesting', f'Cutting work {work.status}', f'{who} {work.status} {work.number} {work.task_name}.')
 
         elif action == 'cancel':
-            if work.status not in (NestingWork.REQUESTED, NestingWork.ACCEPTED) or work.uses.exists():
+            if work.status in (NestingWork.DONE, NestingWork.CANCELLED, NestingWork.CUTTING):
                 raise Refused('This work cannot be cancelled now.')
+            if plates_out:
+                raise Refused('Put the plates back in the store first.')
             if str(user.id) != work.requested_by_id and not can_approve(user):
                 raise Refused('Only the person who asked for it or the approver can cancel.', 403)
             work.status = NestingWork.CANCELLED
 
         elif action in ('take', 'done'):
-            if work.status not in (NestingWork.ACCEPTED, NestingWork.CUTTING):
-                raise Refused('Cutting can be done only after the work is accepted.' if work.status == NestingWork.REQUESTED
-                              else f'This work is {work.status}.')
+            if action == 'take' and work.status not in before_approval:
+                raise Refused('Plates are chosen before approval. Use "Change plate" to take another one.')
+            if action == 'done' and (work.status not in approved or not plates_out):
+                raise Refused('Cutting can be done only after the plate is taken and the work is approved.')
             if action == 'take':
                 sheet = NestingSheet.objects.select_for_update().filter(pk=pick(d, 'sheet_id', 'sheetId')).first()
                 if not sheet:
@@ -208,7 +285,7 @@ class WorkAction(Base):
                 sheet.save(update_fields=['quantity'])
                 SheetUse.objects.create(work=work, sheet=sheet, quantity=qty, by=who)
                 StockMovement.objects.create(sheet=sheet, work=work, kind='take', quantity=-qty, by=who)
-                work.status = NestingWork.CUTTING
+                work.status = NestingWork.PLANNING
             else:
                 qty = whole(d, 'Cut quantity', 'quantity', minimum=1)
                 left = work.quantity - work.done_qty
@@ -238,6 +315,8 @@ class UseReturn(Base):
         if not use:
             raise Refused('This issue does not exist.', 404)
         d, who = request.data, name_of(request.user)
+        if use.work.status == NestingWork.REQUESTED:
+            raise Refused('This plate is waiting for approval. It can be put back after the decision.')
         full = whole(d, 'Sheets returned', 'quantity')
         length = size(d, 'Left-over length', 'offcut_length_mm', 'offcutLengthMm')
         width = size(d, 'Left-over width', 'offcut_width_mm', 'offcutWidthMm')

@@ -1,7 +1,8 @@
 """
 Nesting & Plate Cutting.
 
-    NestingWork   a cutting work request: asked -> accepted / rejected by the Head -> cutting -> done
+    NestingWork   a cutting work: planning (nesting, plate chosen) -> requested (waiting for approval)
+                  -> accepted / rejected -> cutting -> done
     NestingSheet  the Nesting sheet store: one row per lot of identical sheets (or left-over pieces)
     SheetUse      sheets taken from the store for a work, and what came back
     StockMovement every change of store stock (the store history)
@@ -46,11 +47,13 @@ class NestingSheet(models.Model):
 
 
 class NestingWork(models.Model):
+    PLANNING = 'planning'
     REQUESTED, ACCEPTED, REJECTED, CUTTING, DONE, CANCELLED = 'requested', 'accepted', 'rejected', 'cutting', 'done', 'cancelled'
 
     number = models.CharField(max_length=30, unique=True, blank=True)
     project_type = models.CharField(max_length=10, default='internal')      # internal, external
     project_id = models.CharField(max_length=64, blank=True, default='')
+    design_job_id = models.CharField(max_length=64, blank=True, default='')  # the uploaded design being cut
     project_name = models.CharField(max_length=255, blank=True, default='')
     customer_name = models.CharField(max_length=200, blank=True, default='')  # external work
     task_name = models.CharField(max_length=255)                              # what to cut (part / shape)
@@ -58,7 +61,7 @@ class NestingWork(models.Model):
     material_note = models.CharField(max_length=255, blank=True, default='')
     required_date = models.DateField(null=True, blank=True)
     remarks = models.TextField(blank=True, default='')
-    status = models.CharField(max_length=12, default=REQUESTED)
+    status = models.CharField(max_length=12, default=PLANNING)
     done_qty = models.IntegerField(default=0)
     requested_by = models.CharField(max_length=150, blank=True, default='')
     requested_by_id = models.CharField(max_length=64, blank=True, default='')

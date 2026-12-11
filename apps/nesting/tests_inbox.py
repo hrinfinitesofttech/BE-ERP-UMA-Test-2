@@ -25,7 +25,7 @@ class ApprovalsInboxTests(TestCase):
         prj = make('prj', 'department_manager', 'Project Management')
         crm = make('crm', 'department_manager', 'CRM & Sales')
         worker = make('wrk', 'employee', 'CRM & Sales')
-        NestingWork.objects.create(task_name='Ring', quantity=2, project_name='P1')
+        NestingWork.objects.create(task_name='Ring', quantity=2, project_name='P1', status='requested')
         leave = LeaveRequest.objects.create(
             id='L1', leave_number='LV-1', employee_id='wrk', employee_name='Worker', department='CRM & Sales',
             leave_type_id='x', leave_name='Casual', from_date=date(2026, 12, 1),
