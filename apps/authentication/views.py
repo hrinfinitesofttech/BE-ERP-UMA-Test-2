@@ -283,6 +283,18 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
         return qs.order_by('-date_joined', '-id')
 
+    @action(detail=False, methods=['get'])
+    def directory(self, request):
+        """Names to assign work to. Every signed-in user needs them, whatever their data scope, so only
+        name, department and designation are given: no username, contact, salary or other personal data."""
+        people = User.objects.filter(is_active=True, deleted_at__isnull=True).exclude(status__iexact='inactive')
+        return Response([{
+            'id': str(u.id), 'name': u.get_full_name() or u.get_username(),
+            'first_name': u.first_name, 'last_name': u.last_name,
+            'department_id': u.department_id or '', 'department_name': u.department_name or '',
+            'department': u.department_name or '', 'designation': u.designation or '', 'status': 'active',
+        } for u in people.order_by('first_name', 'last_name')])
+
     def get_object(self):
         pk = self.kwargs.get('pk')
         target = User.objects.filter(

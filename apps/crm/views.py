@@ -30,7 +30,8 @@ from .models import (
     SalesOrder,
     Activity,
 )
-from .quotation_approval import NOT_APPROVED, approval_of, approver_name, can_approve, find_revision, record_approval
+from .quotation_approval import NOT_APPROVED, approval_of, approver_name, can_approve, find_revision, record_approval, requester_of
+from apps.core.approval_routes import may_decide, refusal
 from apps.core.approval_security import get_current_user_info
 from .serializers import (
     LeadSerializer,
@@ -1303,6 +1304,11 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                     num_setting.save(update_fields=['current_number'])
             data['id'] = quo_num
             data['quotation_number'] = quo_num
+            # who raised it: the approval goes to this person's approver
+            if not (data.get('sales_person_id') or data.get('salesPersonId')):
+                data['sales_person_id'] = str(request.user.id)
+                if not (data.get('sales_person_name') or data.get('salesPersonName')):
+                    data['sales_person_name'] = approver_name(request.user)
 
             # Price is mandatory: every item of every revision must have a unit rate above zero
             unpriced = []
@@ -1589,8 +1595,10 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         quotation = self.get_object()
         
-        if not can_approve(request.user):
-            return Response({'error': 'Only the CRM & Sales manager or an admin can approve a quotation.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(request.user, requester_of(quotation), can_approve(request.user),
+                         'Only the CRM & Sales manager or an admin can approve a quotation.')
+        if denied:
+            return denied
         revision = find_revision(quotation)
         if approval_of(quotation, revision):
             return Response({'error': 'Quotation is already approved.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1625,7 +1633,8 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Sales', 'Commercial', 'Marketing', 'Management'],
-            allowed_roles=['Sales Manager', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Sales Manager', 'Manager', 'Director', 'Admin'],
+            requester=requester_of(quotation)
         )
         if not allowed:
             return err_resp
@@ -1669,9 +1678,12 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             ))
         )
         revision = find_revision(quotation, revision_no)
-        if new_status.lower() in ['approved', 'rejected'] and not can_approve(request.user):
-            return Response({'error': 'Only the CRM & Sales manager or an admin can approve or reject a quotation.'}, status=status.HTTP_403_FORBIDDEN)
-        if new_status.lower() == 'sent' and not can_approve(request.user) and not approval_of(quotation, revision):
+        approves = may_decide(request.user, requester_of(quotation), can_approve(request.user))
+        if new_status.lower() in ['approved', 'rejected'] and not approves:
+            denied = refusal(request.user, requester_of(quotation), False,
+                             'Only the CRM & Sales manager or an admin can approve or reject a quotation.')
+            return denied
+        if new_status.lower() == 'sent' and not approves and not approval_of(quotation, revision):
             return Response({'error': NOT_APPROVED}, status=status.HTTP_403_FORBIDDEN)
 
         # Apply state machine guards

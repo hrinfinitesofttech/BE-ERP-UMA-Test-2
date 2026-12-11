@@ -364,6 +364,7 @@ api_router.register(r'approvals', ApprovalItemViewSet, basename='approval')
 api_router.register(r'alerts', ERPAlertItemViewSet, basename='alert')
 
 from apps.core.approvals_inbox import ApprovalsInbox
+from apps.core.approval_routes import ApprovalRoutes
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -393,6 +394,7 @@ urlpatterns = [
     path('api/projects/', include('apps.projects.urls')),
 
     path('api/approvals-inbox/', ApprovalsInbox.as_view()),
+    path('api/approval-routes/', ApprovalRoutes.as_view()),
     path('api/', include(api_router.urls)),
 
     path('api/auth/', include('apps.authentication.urls')),

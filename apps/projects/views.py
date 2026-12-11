@@ -1,3 +1,4 @@
+from apps.core.amounts import sees_project_amounts
 from apps.core.softdelete import SoftDeleteViewSetMixin
 import uuid
 from datetime import datetime, date, timedelta
@@ -127,7 +128,7 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 existing.customer_name = cust_name
             if data.get('target_delivery_date') or data.get('targetDeliveryDate') or data.get('deliveryDate'):
                 existing.target_delivery_date = data.get('target_delivery_date') or data.get('targetDeliveryDate') or data.get('deliveryDate')
-            if data.get('order_value') or data.get('orderValue'):
+            if sees_project_amounts(request) and (data.get('order_value') or data.get('orderValue')):
                 try:
                     existing.order_value = float(data.get('order_value') or data.get('orderValue') or 0)
                 except (ValueError, TypeError):
@@ -138,7 +139,7 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 except (ValueError, TypeError):
                     pass
             existing.save()
-            return Response(ProjectJobMasterSerializer(existing).data, status=status.HTTP_200_OK)
+            return Response(ProjectJobMasterSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
 
         if not p_code:
             num_setting = NumberingSetting.objects.filter(doc_type='project').first()
@@ -177,7 +178,7 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         # Auto-create the 16 Standard Planning Stages!
         auto_generate_16_stages(project.id)
 
-        return Response(ProjectJobMasterSerializer(project).data, status=status.HTTP_201_CREATED)
+        return Response(ProjectJobMasterSerializer(project, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
     def perform_destroy(self, instance):
         p_id = instance.id
@@ -779,7 +780,8 @@ class ProjectsDashboardSummaryView(APIView):
                 if key in month_map:
                     val = getattr(p, 'order_value', 0) or getattr(p, 'contract_value', 0) or 0
                     month_map[key]['count'] += 1
-                    month_map[key]['value'] += round(float(val) / 100000, 1)
+                    if sees_project_amounts(request):
+                        month_map[key]['value'] += round(float(val) / 100000, 1)
 
         monthly_creation_data = [
             month_map[k] for k, _ in month_keys

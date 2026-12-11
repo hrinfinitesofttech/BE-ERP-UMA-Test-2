@@ -96,7 +96,7 @@ def get_current_user_info(request):
     }
 
 
-def validate_approval_permission(request, allowed_departments=None, allowed_roles=None):
+def validate_approval_permission(request, allowed_departments=None, allowed_roles=None, requester=None):
     """
     Validates if the user executing approve/reject is authorized:
     - Admin (superuser/staff/Admin role) -> ALWAYS ALLOWED
@@ -112,6 +112,17 @@ def validate_approval_permission(request, allowed_departments=None, allowed_role
             'error': 'Authentication required to approve or reject records.',
             'code': 'UNAUTHENTICATED'
         }, status=status.HTTP_401_UNAUTHORIZED), user_info
+
+    # 0. A chosen approver (Approval Setup) goes before the department rules
+    user = user_info.get('user_obj')
+    if user:
+        from apps.core.approval_routes import approver_of, refusal
+        from apps.core.rbac_permissions import is_admin as admin_account
+        if approver_of(requester):
+            denied = refusal(user, requester, False)
+            return (False, denied, user_info) if denied else (True, None, user_info)
+        if admin_account(user):
+            return True, None, user_info
 
     # 1. Admin bypass
     is_admin = (

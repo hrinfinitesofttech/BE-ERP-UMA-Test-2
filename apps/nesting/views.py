@@ -7,6 +7,7 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.approval_routes import approver_of, find_user, may_decide
 from apps.core.models import Notification
 from apps.core.rbac_permissions import is_admin
 
@@ -170,8 +171,11 @@ class WorkAction(Base):
         user, who, d = request.user, name_of(request.user), request.data
 
         if action in ('accept', 'reject'):
-            if not can_approve(user):
-                raise Refused('Only the admin or the Head of Project Management can accept or reject.', 403)
+            requester = find_user(work.requested_by_id, work.requested_by)
+            if not may_decide(user, requester, can_approve(user)):
+                approver = approver_of(requester)
+                raise Refused(f'This request goes to {name_of(approver)} for approval.' if approver
+                              else 'Only the admin or the Head of Project Management can accept or reject.', 403)
             if work.status != NestingWork.REQUESTED:
                 raise Refused('This work is not waiting for approval any more.')
             work.status = NestingWork.ACCEPTED if action == 'accept' else NestingWork.REJECTED

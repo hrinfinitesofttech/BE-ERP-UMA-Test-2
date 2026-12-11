@@ -1,3 +1,4 @@
+from apps.core.approval_routes import find_user, refusal, routed_ids
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from .weekly_off import weekly_off_name, weekly_off_weekday
 from rest_framework import viewsets, status, permissions
@@ -1212,11 +1213,13 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if not (is_super_admin(user) or is_admin(user)):
             if is_department_manager(user):
                 dept_name = getattr(user, 'department_name', '')
+                if obj.employee_id in routed_ids(user):
+                    return obj
                 if dept_name and obj.department.lower() != dept_name.lower() and obj.employee_id != user.id:
                     from rest_framework.exceptions import PermissionDenied
                     raise PermissionDenied("You do not have permission to access leave requests outside your department.")
             else:
-                if obj.employee_id != user.id:
+                if obj.employee_id != user.id and obj.employee_id not in routed_ids(user):
                     from rest_framework.exceptions import PermissionDenied
                     raise PermissionDenied("You do not have permission to access another employee's leave request.")
         return obj
@@ -1332,8 +1335,10 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             return Response({'error': 'Self-approval of leave requests is strictly prohibited.'}, status=status.HTTP_403_FORBIDDEN)
 
         # Permission check
-        if not (is_super_admin(user) or is_admin(user) or is_department_manager(user) or getattr(user, 'can_approve_leaves', False)):
-            return Response({'error': 'You do not have permission to approve leave requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(leave.employee_id), is_admin(user) or is_department_manager(user) or getattr(user, 'can_approve_leaves', False),
+                         'You do not have permission to approve leave requests.')
+        if denied:
+            return denied
 
         leave.status = 'Approved'
         approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
@@ -1384,8 +1389,10 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if user.id == leave.employee_id:
             return Response({'error': 'Self-action on leave requests is prohibited.'}, status=status.HTTP_403_FORBIDDEN)
 
-        if not (is_super_admin(user) or is_admin(user) or is_department_manager(user) or getattr(user, 'can_approve_leaves', False)):
-            return Response({'error': 'You do not have permission to reject leave requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(leave.employee_id), is_admin(user) or is_department_manager(user) or getattr(user, 'can_approve_leaves', False),
+                         'You do not have permission to reject leave requests.')
+        if denied:
+            return denied
 
         leave.status = 'Rejected'
         approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
@@ -1416,6 +1423,11 @@ class WFHRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='approve')
     def approve_wfh(self, request, pk=None):
         wfh = self.get_object()
+        user = request.user
+        denied = refusal(user, find_user(wfh.employee_id), _is_hr_privileged(user) and (str(wfh.employee_id) != str(user.id) or is_admin(user)),
+                         'You do not have permission to approve work from home requests.')
+        if denied:
+            return denied
         wfh.status = 'Approved'
         wfh.save()
         return Response(WFHRequestSerializer(wfh).data)
@@ -1423,6 +1435,11 @@ class WFHRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='reject')
     def reject_wfh(self, request, pk=None):
         wfh = self.get_object()
+        user = request.user
+        denied = refusal(user, find_user(wfh.employee_id), _is_hr_privileged(user) and (str(wfh.employee_id) != str(user.id) or is_admin(user)),
+                         'You do not have permission to reject work from home requests.')
+        if denied:
+            return denied
         wfh.status = 'Rejected'
         wfh.save()
         return Response(WFHRequestSerializer(wfh).data)
@@ -1434,6 +1451,15 @@ def _is_hr_privileged(user):
         is_super_admin(user) or is_admin(user) or is_department_manager(user)
         or getattr(user, 'can_manage_attendance', False)
     )
+
+
+def _routed_object(view):
+    """The request being approved / rejected, when its employee sends approvals to this user."""
+    if view.action and view.action.startswith(('approve', 'reject')):
+        ids = routed_ids(view.request.user)
+        if ids:
+            return view.queryset.model.objects.filter(pk=view.kwargs.get('pk'), employee_id__in=ids).first()
+    return None
 
 
 def _force_own_identity(request, data):
@@ -1457,6 +1483,9 @@ class MissedPunchRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     search_fields = ['request_number', 'employee_name']
     filterset_fields = ['status', 'employee_id']
+
+    def get_object(self):
+        return _routed_object(self) or super().get_object()
 
     def get_queryset(self):
         user = self.request.user
@@ -1482,8 +1511,10 @@ class MissedPunchRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     def approve_missed_punch(self, request, pk=None):
         mp = self.get_object()
         user = request.user
-        if not (is_super_admin(user) or is_admin(user) or is_department_manager(user) or getattr(user, 'can_manage_attendance', False)):
-            return Response({'error': 'You do not have permission to approve missed punch requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(mp.employee_id), _is_hr_privileged(user),
+                         'You do not have permission to approve missed punch requests.')
+        if denied:
+            return denied
         if mp.employee_id == user.id and not (is_super_admin(user) or is_admin(user)):
             return Response({'error': 'You cannot approve your own missed punch request.'}, status=status.HTTP_403_FORBIDDEN)
         if mp.status != 'Pending':
@@ -1528,8 +1559,10 @@ class MissedPunchRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     def reject_missed_punch(self, request, pk=None):
         mp = self.get_object()
         user = request.user
-        if not (is_super_admin(user) or is_admin(user) or is_department_manager(user) or getattr(user, 'can_manage_attendance', False)):
-            return Response({'error': 'You do not have permission to reject missed punch requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(mp.employee_id), _is_hr_privileged(user),
+                         'You do not have permission to reject missed punch requests.')
+        if denied:
+            return denied
         mp.status = 'Rejected'
         mp.save()
         return Response(MissedPunchRequestSerializer(mp).data)
@@ -1541,6 +1574,9 @@ class AttendanceRegularizationViewSet(SoftDeleteViewSetMixin, viewsets.ModelView
     permission_classes = [permissions.IsAuthenticated]
     search_fields = ['regularization_no', 'employee_name']
     filterset_fields = ['status', 'employee_id']
+
+    def get_object(self):
+        return _routed_object(self) or super().get_object()
 
     def get_queryset(self):
         user = self.request.user
@@ -1557,8 +1593,10 @@ class AttendanceRegularizationViewSet(SoftDeleteViewSetMixin, viewsets.ModelView
     def approve_regularization(self, request, pk=None):
         reg = self.get_object()
         user = request.user
-        if not (is_super_admin(user) or is_admin(user) or is_department_manager(user) or getattr(user, 'can_manage_attendance', False)):
-            return Response({'error': 'You do not have permission to approve regularization requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(reg.employee_id), _is_hr_privileged(user),
+                         'You do not have permission to approve regularization requests.')
+        if denied:
+            return denied
 
         reg.status = 'Approved'
         reg.save()
@@ -1631,10 +1669,15 @@ class OvertimeRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         self.perform_create(serializer)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
+    def get_object(self):
+        return _routed_object(self) or super().get_object()
+
     def _deny_decision(self, request, ot):
         user = request.user
-        if not _is_hr_privileged(user):
-            return Response({'error': 'You do not have permission to decide overtime requests.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(ot.employee_id), _is_hr_privileged(user),
+                         'You do not have permission to decide overtime requests.')
+        if denied:
+            return denied
         if ot.employee_id == user.id and not (is_super_admin(user) or is_admin(user)):
             return Response({'error': 'You cannot approve or reject your own overtime.'}, status=status.HTTP_403_FORBIDDEN)
         return None
@@ -1671,6 +1714,11 @@ class EarlyCheckoutRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet)
     @action(detail=True, methods=['post'], url_path='approve')
     def approve_early_checkout(self, request, pk=None):
         eco = self.get_object()
+        user = request.user
+        denied = refusal(user, find_user(eco.employee_id), _is_hr_privileged(user) and (str(eco.employee_id) != str(user.id) or is_admin(user)),
+                         'You do not have permission to approve early checkout requests.')
+        if denied:
+            return denied
         eco.status = 'Approved'
         eco.save()
         return Response(EarlyCheckoutRequestSerializer(eco).data)
@@ -1678,6 +1726,11 @@ class EarlyCheckoutRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet)
     @action(detail=True, methods=['post'], url_path='reject')
     def reject_early_checkout(self, request, pk=None):
         eco = self.get_object()
+        user = request.user
+        denied = refusal(user, find_user(eco.employee_id), _is_hr_privileged(user) and (str(eco.employee_id) != str(user.id) or is_admin(user)),
+                         'You do not have permission to reject early checkout requests.')
+        if denied:
+            return denied
         eco.status = 'Rejected'
         eco.save()
         return Response(EarlyCheckoutRequestSerializer(eco).data)

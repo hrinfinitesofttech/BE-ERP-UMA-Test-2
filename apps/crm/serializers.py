@@ -1219,6 +1219,11 @@ class QuotationSerializer(UniversalModelSerializerMixin, serializers.ModelSerial
         rep['salesPersonName'] = instance.sales_person_name
         from .quotation_approval import show_approvals
         rep['revisions'] = show_approvals(instance, revs)
+        # may the signed-in user approve it (the person's approver, else the sales manager rule)
+        request = self.context.get('request')
+        if request is not None and request.user.is_authenticated:
+            from .quotation_approval import can_decide
+            rep['canIApprove'] = can_decide(request.user, instance)
         rep['items'] = items
         rep['subtotal'] = subtotal
         rep['taxAmount'] = tax_amount

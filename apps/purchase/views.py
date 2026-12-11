@@ -1,3 +1,4 @@
+from apps.core.approval_routes import find_user
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from datetime import datetime
 from rest_framework import viewsets, permissions, status
@@ -135,7 +136,8 @@ class PurchaseRequisitionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Purchase', 'Procurement', 'Stores', 'Production', 'Planning', 'Management'],
-            allowed_roles=['Purchase Manager', 'Store Manager', 'Production Manager', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Purchase Manager', 'Store Manager', 'Production Manager', 'Manager', 'Director', 'Admin'],
+            requester=find_user(pr.requested_by)
         )
         if not allowed:
             return err_resp
@@ -165,7 +167,8 @@ class PurchaseRequisitionViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Purchase', 'Procurement', 'Stores', 'Production', 'Planning', 'Management'],
-            allowed_roles=['Purchase Manager', 'Store Manager', 'Production Manager', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Purchase Manager', 'Store Manager', 'Production Manager', 'Manager', 'Director', 'Admin'],
+            requester=find_user(pr.requested_by)
         )
         if not allowed:
             return err_resp
@@ -672,7 +675,8 @@ class PurchaseOrderViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Purchase', 'Procurement', 'Management'],
-            allowed_roles=['Purchase Manager', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Purchase Manager', 'Manager', 'Director', 'Admin'],
+            requester=find_user(po.prepared_by)
         )
         if not allowed:
             return err_resp
@@ -702,7 +706,8 @@ class PurchaseOrderViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Purchase', 'Procurement', 'Management'],
-            allowed_roles=['Purchase Manager', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Purchase Manager', 'Manager', 'Director', 'Admin'],
+            requester=find_user(po.prepared_by)
         )
         if not allowed:
             return err_resp

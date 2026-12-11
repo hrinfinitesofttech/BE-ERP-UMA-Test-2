@@ -33,6 +33,8 @@ class User(AbstractUser):
     role_name = models.CharField(max_length=100, blank=True, default='')
     reporting_manager_id = models.CharField(max_length=64, blank=True, null=True)
     reporting_manager_name = models.CharField(max_length=150, blank=True, null=True)
+    # who approves this employee's requests (Approval Setup page); blank = the module's department rules
+    approver_id = models.CharField(max_length=64, blank=True, default='')
     joining_date = models.CharField(max_length=30, blank=True, default='')
     employment_type = models.CharField(max_length=50, default='full_time')
     status = models.CharField(max_length=30, default='active')

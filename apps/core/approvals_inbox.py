@@ -10,7 +10,8 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.core.rbac_permissions import is_admin, is_department_manager
+from apps.core.approval_routes import find_user, may_decide, routed_ids
+from apps.core.rbac_permissions import is_admin, is_department_manager, is_super_admin
 
 log = logging.getLogger(__name__)
 LIMIT = 50
@@ -24,6 +25,13 @@ def item(kind, label, obj, ref, title, detail, by, at, approve, reject):
     return {'key': f'{kind}-{obj.pk}', 'type': kind, 'label': label, 'ref': str(ref or ''), 'title': str(title or ''),
             'detail': str(detail or ''), 'requested_by': str(by or ''), 'date': str(at or '')[:10],
             'approve': approve, 'reject': reject}
+
+
+def mine(user, requester, default):
+    """Is this request waiting for this user? Nobody but an admin decides their own."""
+    if requester and str(requester.id) == str(user.id) and not is_admin(user):
+        return False
+    return may_decide(user, requester, default)
 
 
 def team_ids(user):
@@ -41,9 +49,9 @@ def attendance_requests(user):
     manager = is_department_manager(user)
     leaves = manager or getattr(user, 'can_approve_leaves', False)
     attendance = manager or getattr(user, 'can_manage_attendance', False)
-    if not (admin or leaves or attendance):
+    if not (admin or leaves or attendance or routed_ids(user)):
         return
-    team = None if admin else team_ids(user)
+    team = set() if admin else set(team_ids(user))
     sources = [
         (leaves, 'hr.LeaveRequest', 'leave', 'Leave', 'leave-requests', 'leave_number',
          lambda r: (f'{r.leave_name}: {r.number_of_days} day(s)', f'{r.from_date} to {r.to_date} · {r.reason}')),
@@ -59,14 +67,15 @@ def attendance_requests(user):
          lambda r: (f'Early checkout on {r.date}', r.reason)),
     ]
     for allowed, label, kind, name, path, ref, describe in sources:
-        if not (admin or allowed):
-            continue
         try:
             rows = model(label).objects.filter(status__iexact='Pending')
-            if team is not None:
-                rows = rows.filter(employee_id__in=team)
+            shown = 0
             # nobody decides their own request here
-            for r in rows.exclude(employee_id=str(user.id)).order_by('-pk')[:LIMIT]:
+            for r in rows.exclude(employee_id=str(user.id)).order_by('-pk'):
+                default = admin or (allowed and str(r.employee_id) in team)
+                if shown >= LIMIT or not may_decide(user, find_user(r.employee_id), default):
+                    continue
+                shown += 1
                 title, detail = describe(r)
                 yield item(kind, name, r, getattr(r, ref), f'{r.employee_name} — {title}', detail, r.employee_name,
                            getattr(r, 'created_at', None) or getattr(r, 'date', None) or getattr(r, 'from_date', None),
@@ -77,9 +86,10 @@ def attendance_requests(user):
 
 def nesting(user):
     from apps.nesting.views import can_approve
-    if not can_approve(user):
-        return
+    default = can_approve(user)
     for w in model('nesting.NestingWork').objects.filter(status='requested')[:LIMIT]:
+        if not mine(user, find_user(w.requested_by_id, w.requested_by), default):
+            continue
         yield item('nesting', 'Nesting Cutting', w, w.number, f'{w.task_name} × {w.quantity}',
                    w.project_name or w.customer_name, w.requested_by, w.requested_at,
                    f'/nesting/works/{w.pk}/accept/', f'/nesting/works/{w.pk}/reject/')
@@ -87,26 +97,32 @@ def nesting(user):
 
 def quotations(user):
     from apps.crm.quotation_approval import can_approve
-    if not can_approve(user):
-        return
-    for q in model('crm.Quotation').objects.filter(status__in=['pending_approval', 'submitted']).order_by('-pk')[:LIMIT]:
+    default = can_approve(user)
+    # a new quotation is saved as "internal_review": that is the state waiting for approval
+    waiting = ['internal_review', 'pending_approval', 'submitted']
+    for q in model('crm.Quotation').objects.filter(status__in=waiting).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(q.sales_person_id, q.sales_person_name), default):
+            continue
         yield item('quotation', 'Quotation', q, q.quotation_number, q.customer_name, f'₹ {q.grand_total or q.total_amount:,.0f}',
                    q.sales_person_name, q.date, f'/quotations/{q.pk}/approve/', f'/quotations/{q.pk}/reject/')
 
 
 def purchase(user):
-    if not is_department_manager(user):
-        return
+    manager = is_department_manager(user)
     department = (getattr(user, 'department_name', '') or '').lower()
-    if is_admin(user) or any(w in department for w in ('purchase', 'store', 'production')):
-        for r in model('purchase.PurchaseRequisition').objects.filter(status__in=['pending_approval', 'submitted']).order_by('-pk')[:LIMIT]:
-            yield item('purchase-requisition', 'Purchase Requisition', r, r.pr_number, f'{r.department} — {r.job_number or r.pr_number}',
-                       f'Estimated ₹ {r.total_estimated_cost:,.0f} · needed by {r.required_by_date}', r.requested_by, r.request_date,
-                       f'/purchase-requisitions/{r.pk}/approve/', f'/purchase-requisitions/{r.pk}/reject/')
-    if is_admin(user) or 'purchase' in department:
-        for o in model('purchase.PurchaseOrder').objects.filter(status='pending_approval').order_by('-pk')[:LIMIT]:
-            yield item('purchase-order', 'Purchase Order', o, o.po_number, o.supplier_name, f'Job {o.job_number or "-"}',
-                       getattr(o, 'created_by', ''), o.date, f'/purchase-orders/{o.pk}/approve/', f'/purchase-orders/{o.pk}/reject/')
+    requisitions = manager and (is_admin(user) or any(w in department for w in ('purchase', 'store', 'production')))
+    for r in model('purchase.PurchaseRequisition').objects.filter(status__in=['pending_approval', 'submitted']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(r.requested_by), requisitions):
+            continue
+        yield item('purchase-requisition', 'Purchase Requisition', r, r.pr_number, f'{r.department} — {r.job_number or r.pr_number}',
+                   f'Estimated ₹ {r.total_estimated_cost:,.0f} · needed by {r.required_by_date}', r.requested_by, r.request_date,
+                   f'/purchase-requisitions/{r.pk}/approve/', f'/purchase-requisitions/{r.pk}/reject/')
+    orders = manager and (is_admin(user) or 'purchase' in department)
+    for o in model('purchase.PurchaseOrder').objects.filter(status='pending_approval').order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(o.prepared_by), orders):
+            continue
+        yield item('purchase-order', 'Purchase Order', o, o.po_number, o.supplier_name, f'Job {o.job_number or "-"}',
+                   o.prepared_by, o.date, f'/purchase-orders/{o.pk}/approve/', f'/purchase-orders/{o.pk}/reject/')
 
 
 def payments(user):
@@ -129,19 +145,20 @@ def payments(user):
 
 def design(user):
     department = (getattr(user, 'department_name', '') or '').lower()
-    if not (is_admin(user) or (is_department_manager(user) and 'design' in department)):
-        return
+    default = is_admin(user) or (is_department_manager(user) and 'design' in department)
     for j in model('designer.DesignJob').objects.filter(status__in=['submitted', 'under_review', 'pending_approval']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(j.assigned_designer), default):
+            continue
         number = getattr(j, 'design_job_number', '') or j.pk
         yield item('design', 'Design Approval', j, number, getattr(j, 'product_name', '') or number,
-                   getattr(j, 'job_number', ''), getattr(j, 'assigned_designer_name', ''), getattr(j, 'due_date', ''),
+                   getattr(j, 'job_number', ''), j.assigned_designer, getattr(j, 'due_date', ''),
                    f'/design-jobs/{j.pk}/approve/', f'/design-jobs/{j.pk}/reject/')
 
 
 def approval_center(user):
-    if not is_admin(user):
-        return
     for a in model('integration.ApprovalItem').objects.filter(status__iexact='Pending').order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(a.requester_name), is_admin(user)):
+            continue
         yield item('general', 'Approval', a, a.record_number, a.title, a.related_job_number, a.requester_name, a.request_date,
                    f'/approvals/{a.pk}/approve/', f'/approvals/{a.pk}/reject/')
 
@@ -158,5 +175,5 @@ class ApprovalsInbox(APIView):
             except Exception:
                 log.exception('approvals inbox: %s', source.__name__)
         approver = bool(is_department_manager(user) or getattr(user, 'can_approve_leaves', False)
-                        or getattr(user, 'can_manage_attendance', False))
+                        or getattr(user, 'can_manage_attendance', False) or routed_ids(user))
         return Response({'is_approver': approver or bool(found), 'items': found})

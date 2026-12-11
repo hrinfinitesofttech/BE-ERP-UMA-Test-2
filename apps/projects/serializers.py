@@ -1,3 +1,4 @@
+from apps.core.amounts import HideProjectAmounts, sees_project_amounts
 from rest_framework import serializers
 from apps.core.base_serializers import UniversalModelSerializerMixin
 from .models import (
@@ -103,7 +104,9 @@ class ProjectPlanningStageSerializer(serializers.ModelSerializer):
         }
 
 
-class ProjectMilestoneSerializer(serializers.ModelSerializer):
+class ProjectMilestoneSerializer(HideProjectAmounts, serializers.ModelSerializer):
+    amount_fields = ('payment_amount', 'paymentAmount')
+
     class Meta:
         model = ProjectMilestone
         fields = [
@@ -388,10 +391,15 @@ class CustomerChangeRequestSerializer(serializers.ModelSerializer):
         rep['approvalStatus'] = instance.approval_status or instance.status or 'requested'
         rep['approvedBy'] = instance.approved_by
         rep['approvedDate'] = instance.approved_date
+        if not sees_project_amounts(self.context.get('request')):
+            for name in ('cost_impact', 'impact_on_cost', 'costImpact'):
+                rep[name] = 0
         return rep
 
 
-class ProjectCostSerializer(serializers.ModelSerializer):
+class ProjectCostSerializer(HideProjectAmounts, serializers.ModelSerializer):
+    amount_fields = ('estimated_amount', 'actual_amount', 'estimatedAmount', 'actualAmount')
+
     class Meta:
         model = ProjectCost
         fields = [
@@ -404,7 +412,8 @@ class ProjectCostSerializer(serializers.ModelSerializer):
         ]
 
 
-class ProjectJobMasterSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer):
+class ProjectJobMasterSerializer(HideProjectAmounts, UniversalModelSerializerMixin, serializers.ModelSerializer):
+    amount_fields = ('order_value', 'orderValue')
     planning_stages = ProjectPlanningStageSerializer(many=True, read_only=True)
     milestones = ProjectMilestoneSerializer(many=True, read_only=True)
 

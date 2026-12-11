@@ -1,5 +1,6 @@
 from rest_framework.parsers import MultiPartParser
 from . import bom_excel
+from apps.core.approval_routes import find_user
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from datetime import datetime
 from django.db import models, connection, transaction
@@ -272,7 +273,8 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Design', 'Engineering', 'R&D', 'Technical', 'Management'],
-            allowed_roles=['Design Manager', 'Chief Engineer', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Design Manager', 'Chief Engineer', 'Manager', 'Director', 'Admin'],
+            requester=find_user(job.assigned_designer) if job else None
         )
         if not allowed:
             return err_resp
@@ -348,7 +350,8 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         allowed, err_resp, user_info = validate_approval_permission(
             request,
             allowed_departments=['Design', 'Engineering', 'R&D', 'Technical', 'Management'],
-            allowed_roles=['Design Manager', 'Chief Engineer', 'Manager', 'Director', 'Admin']
+            allowed_roles=['Design Manager', 'Chief Engineer', 'Manager', 'Director', 'Admin'],
+            requester=find_user(job.assigned_designer) if job else None
         )
         if not allowed:
             return err_resp

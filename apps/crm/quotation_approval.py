@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from apps.core.approval_routes import find_user, may_decide
 from apps.core.keys import both_cases
 
 from .models import QuotationApproval
@@ -21,6 +22,14 @@ def can_approve(user):
     in_sales = any(word in department for word in ('crm', 'sales', 'management'))
     is_manager = role_type == 'department_manager' or any(word in role for word in ('manager', 'head', 'director'))
     return in_sales and is_manager
+
+
+def requester_of(quotation):
+    return find_user(quotation.sales_person_id, quotation.sales_person_name)
+
+
+def can_decide(user, quotation):
+    return may_decide(user, requester_of(quotation), can_approve(user))
 
 
 def approver_name(user):

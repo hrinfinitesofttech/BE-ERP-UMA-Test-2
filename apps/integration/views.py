@@ -1,3 +1,4 @@
+from apps.core.amounts import sees_project_amounts
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from rest_framework import viewsets, status, permissions
 from rest_framework.views import APIView
@@ -173,6 +174,9 @@ class Job360APIView(APIView):
             'profitAmount': profit,
             'marginPercent': margin,
         }
+        amounts = sees_project_amounts(request)
+        if not amounts:
+            header.update(totalJobValue=0, totalJobCost=0, profitAmount=0, marginPercent=0)
 
         crm = {
             'leadNumber': _s(getattr(lead, 'lead_no', '')),
@@ -189,6 +193,8 @@ class Job360APIView(APIView):
             'salesOrderDate': _s(getattr(so, 'order_date', '')),
             'salesOrderValue': _num(getattr(so, 'order_value', 0)) or _num(getattr(so, 'grand_total', 0)),
         }
+        if not amounts:
+            crm.update(quotationValue=0, salesOrderValue=0)
 
         prj_id = getattr(prj, 'id', '') or getattr(mfg_job, 'project_id', '') or ''
         milestones = ProjectMilestone.objects.filter(project_id=prj_id) if prj_id else ProjectMilestone.objects.none()
@@ -371,6 +377,9 @@ class Job360APIView(APIView):
             'grossMarginAmount': profit,
             'grossMarginPercent': margin,
         }
+        if not amounts:  # what the job earns and costs is for admins only
+            accounts.update(invoiceValue=0, gstAmount=0, grandTotal=0, receivedAmount=0, outstandingBalance=0,
+                            totalActualCost=0, grossMarginAmount=0, grossMarginPercent=0)
 
         amc = AMCContract.objects.filter(customer_machine_id=getattr(machine, 'id', '__none__')).first() if machine else None
         srs = ServiceRequest.objects.filter(job_number=job_no)
