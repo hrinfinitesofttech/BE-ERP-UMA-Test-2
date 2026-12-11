@@ -82,4 +82,4 @@ class NestingFlowTests(TestCase):
         self.assertEqual(post(worker, 'done', {'quantity': 1}).status_code, 400)
         self.assertEqual(post(worker, 'take', {'sheetId': sheet['id'], 'quantity': 1}).status_code, 200)
         again = post(worker, 'submit').json()
-        self.assertEqual((again['status'], again['reject_reason']), ('requested', ''))
+        self.assertEqual((again['status'], again['rejectReason']), ('requested', ''))
