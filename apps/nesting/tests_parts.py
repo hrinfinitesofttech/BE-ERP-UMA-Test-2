@@ -76,6 +76,12 @@ class DesignPartFlowTests(TestCase):
         self.assertEqual(row['revision'], 1)
         self.assertEqual(self.api.patch(f"/api/nesting/parts/{first['id']}/", {'fileUrl': ''}, format='json').status_code, 400)
 
+    def test_later_uploads_come_below_earlier_ones(self):
+        self.add({'partNo': '10', 'partName': 'Base', 'fileUrl': '/a/'}, {'partNo': '9', 'partName': 'Top', 'fileUrl': '/b/'})
+        self.add({'partNo': '2', 'partName': 'Rib', 'fileUrl': '/c/'}, {'partName': 'No number', 'fileUrl': '/d/'})
+        items = self.api.get('/api/nesting/parts/?designJobId=D1').json()['items']
+        self.assertEqual([p['partNo'] for p in items], ['10', '9', '2', 'P-004'])   # upload order, auto number continues
+
 
 class PartStartTests(TestCase):
     """Start = pick a store sheet and send for approval; cutting is marked done only after approval."""

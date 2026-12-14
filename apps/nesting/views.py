@@ -554,7 +554,8 @@ class Parts(Base):
 
     def get(self, request):
         job_id = request.query_params.get('design_job_id') or request.query_params.get('designJobId')
-        parts = DesignPart.objects.prefetch_related('works__uses__sheet')
+        # in the order they were uploaded: a later zip's parts come below the earlier ones
+        parts = DesignPart.objects.prefetch_related('works__uses__sheet').order_by('design_job_id', 'id')
         if request.query_params.get('pending') not in ('1', 'true'):
             parts = parts.exclude(file_url='')
         jobs = {j.id: j for j in live_jobs()}
