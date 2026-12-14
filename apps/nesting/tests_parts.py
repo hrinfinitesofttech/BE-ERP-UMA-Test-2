@@ -1,0 +1,102 @@
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from apps.authentication.models import User
+
+from .tests import design
+
+
+class DesignPartFlowTests(TestCase):
+    """Design uploads part drawings -> Nesting cuts each part -> Production sees it is cut."""
+
+    def setUp(self):
+        self.boss = User.objects.create(id='ADM', username='boss', role_type='admin')
+        self.api = APIClient()
+        self.api.force_authenticate(self.boss)
+        design('D1')   # no job-level drawing: its parts carry the drawings
+
+    def add(self, *parts):
+        return self.api.post('/api/nesting/parts/', {'designJobId': 'D1', 'parts': list(parts)}, format='json')
+
+    def test_parts_flow_to_nesting_and_production(self):
+        res = self.add({'partName': 'Side plate', 'quantity': 4, 'material': 'SS 304', 'thicknessMm': 3,
+                        'fileName': 'side.dxf', 'fileUrl': '/api/design-files/a/download/'},
+                       {'partName': 'Base', 'fileName': 'base.dxf', 'fileUrl': '/api/design-files/b/download/'})
+        self.assertEqual(res.status_code, 201, res.content)
+        side, base = res.json()['items']
+        self.assertEqual((side['partNo'], base['partNo']), ('P-001', 'P-002'))
+        self.assertEqual(side['status'], 'ready')
+        # the job shows up for nesting because its parts have drawings
+        self.assertIn('D1', [d['id'] for d in self.api.get('/api/nesting/designs/').json()['items']])
+
+        sheet = self.api.post('/api/nesting/sheets/', {'material': 'SS 304', 'thicknessMm': 3, 'quantity': 2}, format='json').json()
+        work = self.api.post('/api/nesting/works/', {'designPartId': side['id'], 'quantity': 4}, format='json')
+        self.assertEqual(work.status_code, 201, work.content)
+        work = work.json()
+        self.assertEqual((work['taskName'], work['partNo']), ('P-001 Side plate', 'P-001'))
+        self.assertEqual(self.part(side['id'])['status'], 'nesting')
+
+        for action, body in (('take', {'sheetId': sheet['id'], 'quantity': 1}), ('submit', {}), ('accept', {}),
+                             ('done', {'quantity': 3})):
+            res = self.api.post(f"/api/nesting/works/{work['id']}/{action}/", body, format='json')
+            self.assertEqual(res.status_code, 200, (action, res.content))
+        self.assertEqual((self.part(side['id'])['status'], self.part(side['id'])['cutQty']), ('cutting', 3))  # work still open
+        self.api.post(f"/api/nesting/works/{work['id']}/done/", {'quantity': 1}, format='json')
+        self.assertEqual(self.part(side['id'])['status'], 'cut')
+        self.assertEqual(self.part(base['id'])['status'], 'ready')
+
+        # a part that nesting has started cannot be deleted; an untouched one can
+        self.assertEqual(self.api.delete(f"/api/nesting/parts/{side['id']}/").status_code, 400)
+        self.assertEqual(self.api.delete(f"/api/nesting/parts/{base['id']}/").status_code, 204)
+
+    def part(self, pk):
+        return next(p for p in self.api.get('/api/nesting/parts/?designJobId=D1').json()['items'] if p['id'] == pk)
+
+    def test_new_drawing_is_a_new_revision_and_part_numbers_stay_unique(self):
+        part = self.add({'partNo': 'A1', 'partName': 'Rib', 'fileUrl': '/x/'}).json()['items'][0]
+        res = self.api.patch(f"/api/nesting/parts/{part['id']}/", {'fileUrl': '/y/', 'fileName': 'rib-r1.dxf'}, format='json')
+        self.assertEqual(res.json()['revision'], 1)
+        self.assertEqual(self.add({'partNo': 'A1', 'partName': 'Copy'}).status_code, 400)
+        self.assertEqual(self.add({'partName': ''}).status_code, 400)
+
+
+class PartStartTests(TestCase):
+    """Start = pick a store sheet and send for approval; cutting is marked done only after approval."""
+
+    def setUp(self):
+        self.boss = User.objects.create(id='ADM', username='boss', role_type='admin')
+        self.worker = User.objects.create(id='W1', username='worker', role_type='employee')
+        design('D1')
+        self.boss_api, self.worker_api = APIClient(), APIClient()
+        self.boss_api.force_authenticate(self.boss)
+        self.worker_api.force_authenticate(self.worker)
+        self.part = self.boss_api.post('/api/nesting/parts/', {'designJobId': 'D1', 'parts': [
+            {'partName': 'Rib', 'quantity': 6, 'material': 'MS', 'thicknessMm': 5, 'fileUrl': '/f/'}]}, format='json').json()['items'][0]
+        self.sheet = self.boss_api.post('/api/nesting/sheets/', {'material': 'MS', 'thicknessMm': 5, 'quantity': 3}, format='json').json()
+
+    def status(self):
+        return next(p for p in self.worker_api.get('/api/nesting/parts/').json()['items'] if p['id'] == self.part['id'])
+
+    def test_start_waits_for_approval_then_done(self):
+        url = f"/api/nesting/parts/{self.part['id']}/start/"
+        self.assertEqual(self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 9}, format='json').status_code, 400)
+        res = self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 1}, format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        row = res.json()
+        self.assertEqual(row['status'], 'waiting')
+        work = row['openWork']['id']
+        # not approved yet: cannot be marked done, and the worker cannot approve it
+        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/done/', {'quantity': 6}, format='json').status_code, 400)
+        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/accept/', {}, format='json').status_code, 403)
+        self.assertEqual(self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 1}, format='json').status_code, 400)
+
+        self.boss_api.post(f'/api/nesting/works/{work}/reject/', {'reason': 'use 6 mm'}, format='json')
+        self.assertEqual(self.status()['status'], 'rejected')
+        self.assertEqual(self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 1}, format='json').json()['openWork']['id'], work)
+
+        self.assertEqual(self.boss_api.post(f'/api/nesting/works/{work}/accept/', {}, format='json').status_code, 200)
+        self.assertEqual(self.status()['status'], 'cutting')
+        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/done/', {'quantity': 6}, format='json').status_code, 200)
+        self.assertEqual(self.status()['status'], 'cut')
+        stock = self.worker_api.get('/api/nesting/sheets/').json()['items'][0]['quantity']
+        self.assertEqual(stock, 1)   # two sheets taken, one each time it was sent

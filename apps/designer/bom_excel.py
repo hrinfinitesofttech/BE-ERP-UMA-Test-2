@@ -94,10 +94,12 @@ def _lines(rows, start, columns):
             if any(value(f) for f in ('thk', 'size', 'quantity')):
                 warnings.append(f'Row {number}: no description, skipped.')
             continue
-        code = value('pCode').upper().replace('.', '') or 'C'
-        if code not in PROCESS_CODES:
-            warnings.append(f'Row {number}: process "{value("pCode")}" is not C, B, OC, P or M - set to C.')
-            code = 'C'
+        # one line can need several processes, e.g. "OC+B" or "C, B"
+        given_codes = [c for c in re.split(r'[\s+,/&]+', value('pCode').upper().replace('.', '')) if c]
+        wrong = [c for c in given_codes if c not in PROCESS_CODES]
+        if wrong:
+            warnings.append(f'Row {number}: process "{value("pCode")}" is not C, B, OC, P or M - {", ".join(wrong)} left out.')
+        code = '+'.join(dict.fromkeys(c for c in given_codes if c in PROCESS_CODES)) or 'C'
         quantity = 1
         given = value('quantity')
         if given:

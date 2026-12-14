@@ -36,8 +36,10 @@ class BOMExcelTests(TestCase):
             [1, 'TANK SHELL', 'b', 5.0, '7868 X 5500 LG', 'SS 316', 2, 'urgent'],
             [2, 'TOP CONE', 'X', '4 THK', '', '', '', ''],
             [3, '', '', 8, '', '', 1, ''],
+            [4, 'SIDE FRAME', 'oc + b', 3, '', 'MS', 2, ''],
         ]))
-        self.assertEqual(len(data['lines']), 2)
+        self.assertEqual(len(data['lines']), 3)
+        self.assertEqual(data['lines'][2]['pCode'], 'OC+B')  # several processes on one line
         self.assertEqual(data['lines'][0], {'description': 'TANK SHELL', 'pCode': 'B', 'thk': '5', 'size': '7868 X 5500 LG',
                                             'mat': 'SS 316', 'quantity': 2, 'remarks': 'urgent', 'partNumber': ''})
         self.assertEqual((data['lines'][1]['pCode'], data['lines'][1]['quantity']), ('C', 1))

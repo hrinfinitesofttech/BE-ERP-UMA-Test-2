@@ -1,4 +1,4 @@
-"""API under /api/nesting/ : designs to cut, cutting works and the nesting sheet store."""
+"""API under /api/nesting/ : design parts and designs to cut, cutting works and the nesting sheet store."""
 from datetime import datetime
 
 from django.db import transaction
@@ -12,7 +12,7 @@ from apps.core.models import Notification
 from apps.core.rbac_permissions import is_admin
 from apps.designer.models import DesignJob
 
-from .models import NestingSheet, NestingWork, StockMovement, SheetUse
+from .models import DesignPart, NestingSheet, NestingWork, StockMovement, SheetUse
 
 
 class Refused(Exception):
@@ -110,7 +110,8 @@ def use_row(u):
 def work_row(w):
     return {
         'id': w.id, 'number': w.number, 'project_type': w.project_type, 'project_id': w.project_id,
-        'design_job_id': w.design_job_id, 'project_name': w.project_name, 'customer_name': w.customer_name, 'task_name': w.task_name,
+        'design_job_id': w.design_job_id, 'design_part_id': w.design_part_id,
+        'part_no': w.design_part.part_no if w.design_part else '', 'project_name': w.project_name, 'customer_name': w.customer_name, 'task_name': w.task_name,
         'quantity': w.quantity, 'done_qty': w.done_qty, 'material_note': w.material_note,
         'required_date': w.required_date, 'remarks': w.remarks, 'status': w.status,
         'requested_by': w.requested_by, 'requested_at': w.requested_at, 'decided_by': w.decided_by,
@@ -120,7 +121,7 @@ def work_row(w):
 
 
 def works():
-    return NestingWork.objects.prefetch_related('uses__sheet', 'movements__sheet')
+    return NestingWork.objects.select_related('design_part').prefetch_related('uses__sheet', 'movements__sheet')
 
 
 def design_files(job):
@@ -132,10 +133,16 @@ def design_files(job):
     return files
 
 
+def live_jobs():
+    """Design jobs that were not deleted or turned down."""
+    return DesignJob.objects.filter(deleted_at__isnull=True).exclude(status__in=['rejected', 'disapproved', 'cancelled'])
+
+
 def designs():
-    """Only designs that have a file and were not turned down can be cut."""
-    jobs = DesignJob.objects.filter(deleted_at__isnull=True).exclude(status__in=['rejected', 'disapproved', 'cancelled'])
-    return [(job, files) for job in jobs.order_by('-updated_at') if (files := design_files(job))]
+    """Only designs that have a file (on the job or on one of its parts) and were not turned down can be cut."""
+    with_parts = set(DesignPart.objects.exclude(file_url='').values_list('design_job_id', flat=True))
+    return [(job, files) for job in live_jobs().order_by('-updated_at')
+            if (files := design_files(job)) or job.id in with_parts]
 
 
 def design_label(job):
@@ -156,6 +163,9 @@ class Designs(Base):
     """The design department's uploads, waiting to be nested and cut."""
 
     def get(self, request):
+        parts = {}
+        for job_id in DesignPart.objects.values_list('design_job_id', flat=True):
+            parts[job_id] = parts.get(job_id, 0) + 1
         used = {}
         for w in NestingWork.objects.exclude(design_job_id='').exclude(status=NestingWork.CANCELLED):
             used.setdefault(w.design_job_id, []).append(
@@ -168,6 +178,7 @@ class Designs(Base):
             'status': job.status, 'drawing_title': job.drawing_title, 'revision': job.active_revision,
             'remarks': job.remarks, 'designer': job.assigned_designer, 'label': design_label(job),
             'files': files, 'works': used.get(job.id, []),
+            'parts_count': parts.get(job.id, 0),
         } for job, files in designs()]})
 
 
@@ -192,11 +203,20 @@ class Works(Base):
         if kind not in ('internal', 'external'):
             raise Refused('Select Internal or External project.')
         task = text(d, 'task_name', 'taskName')
-        if not task:
+        if not task and not pick(d, 'design_part_id', 'designPartId'):
             raise Refused('Enter what has to be cut.')
         project = text(d, 'project_name', 'projectName')
         customer = text(d, 'customer_name', 'customerName', limit=200)
         project_id, design_id = text(d, 'project_id', 'projectId', limit=64), ''
+        part = None
+        part_id = pick(d, 'design_part_id', 'designPartId')
+        if part_id:
+            part = DesignPart.objects.filter(pk=part_id).first()
+            if not part or not part.file_url:
+                raise Refused('This part has no drawing uploaded.')
+            kind = 'internal'
+            d = {**d, 'design_job_id': part.design_job_id}
+            task = task or f'{part.part_no} {part.part_name}'[:255]
         if kind == 'internal':
             design_id = text(d, 'design_job_id', 'designJobId', limit=64)
             job = next((j for j, _ in designs() if j.id == design_id), None)
@@ -206,7 +226,7 @@ class Works(Base):
         if kind == 'external' and not customer:
             raise Refused('Enter the customer name.')
         work = NestingWork.objects.create(
-            project_type=kind, project_id=project_id, design_job_id=design_id, project_name=project,
+            project_type=kind, project_id=project_id, design_job_id=design_id, design_part=part, project_name=project,
             customer_name=customer, task_name=task, quantity=whole(d, 'Quantity', 'quantity', minimum=1),
             material_note=text(d, 'material_note', 'materialNote'), required_date=day(d, 'required_date', 'requiredDate'),
             remarks=text(d, 'remarks', limit=2000), requested_by=name_of(request.user), requested_by_id=str(request.user.id))
@@ -303,6 +323,13 @@ class WorkAction(Base):
             raise Refused('Unknown action.', 404)
 
         work.save()
+        if action == 'done' and work.design_part_id:
+            part = work.design_part
+            cut = part_cut_qty(part)
+            if cut >= part.quantity:
+                notify('production', f'Part cut: {part.part_no} {part.part_name}',
+                       f'All {part.quantity} pieces of {part.part_no} {part.part_name} are cut ({work.project_name}). Production can start.',
+                       '/production/cutting', 'success', 'high')
         return Response(work_row(works().get(pk=work.pk)))
 
 
@@ -390,3 +417,221 @@ class SheetStock(Base):
             StockMovement.objects.create(sheet=sheet, kind='add' if change > 0 else 'adjust', quantity=change,
                                          by=name_of(request.user), remarks=note)
         return Response(sheet_row(sheet))
+
+
+# ------------------------------------------------------------------------------------------------- design parts
+
+def part_cut_qty(part):
+    return sum(w.done_qty for w in part.works.all() if w.status != NestingWork.CANCELLED)
+
+
+OPEN_STAGE = {NestingWork.PLANNING: 'nesting', NestingWork.REQUESTED: 'waiting', NestingWork.REJECTED: 'rejected',
+              NestingWork.ACCEPTED: 'cutting', NestingWork.CUTTING: 'cutting'}
+
+
+def open_work(part_works):
+    """The work still running on a part (the newest one), if any."""
+    return next((w for w in sorted(part_works, key=lambda w: w.id, reverse=True) if w.status in OPEN_STAGE), None)
+
+
+def part_status(part, part_works):
+    """
+    ready (drawing uploaded, nothing started) / nesting (plate being chosen) / waiting (for approval) /
+    rejected / cutting (approved) / partly_cut / cut.
+    """
+    live = [w for w in part_works if w.status != NestingWork.CANCELLED]
+    cut = sum(w.done_qty for w in live)
+    if cut >= part.quantity:
+        return 'cut', cut
+    work = open_work(live)
+    if work:
+        return OPEN_STAGE[work.status], cut
+    return ('partly_cut' if cut else 'ready'), cut
+
+
+def part_row(p, job=None, user=None):
+    part_works = list(p.works.all())
+    status, cut = part_status(p, part_works)
+    work = open_work(part_works)
+    current = None
+    if work:
+        current = {'id': work.id, 'number': work.number, 'status': work.status, 'quantity': work.quantity,
+                   'done_qty': work.done_qty, 'reject_reason': work.reject_reason, 'decided_by': work.decided_by,
+                   'requested_by': work.requested_by, 'sheets': [f'{u.sheet.sheet_no} x {u.quantity - u.returned_qty}'
+                                                             for u in work.uses.all() if u.quantity > u.returned_qty]}
+        if user is not None and work.status == NestingWork.REQUESTED:
+            requester = find_user(work.requested_by_id, work.requested_by)
+            approver = approver_of(requester)
+            current['can_decide'] = may_decide(user, requester, can_approve(user))
+            current['approver_name'] = name_of(approver) if approver else ''
+    done_at = max((w.done_at for w in part_works if w.done_at), default=None)
+    return {
+        'id': p.id, 'design_job_id': p.design_job_id, 'part_no': p.part_no, 'part_name': p.part_name,
+        'material': p.material, 'thickness_mm': p.thickness_mm, 'quantity': p.quantity, 'remarks': p.remarks,
+        'file_name': p.file_name, 'file_url': p.file_url, 'file_size': p.file_size, 'revision': p.revision,
+        'uploaded_by': p.uploaded_by, 'uploaded_at': p.uploaded_at,
+        'status': status, 'cut_qty': cut, 'cut_at': done_at if status == 'cut' else None, 'open_work': current,
+        'works': [{'id': w.id, 'number': w.number, 'status': w.status, 'quantity': w.quantity, 'done_qty': w.done_qty}
+                  for w in part_works if w.status != NestingWork.CANCELLED],
+        'project_number': (job.project_number or job.job_number) if job else '',
+        'design_job_number': job.design_job_number if job else '', 'product_name': job.product_name if job else '',
+        'customer_name': job.customer_name if job else '', 'label': design_label(job) if job else '',
+    }
+
+
+def part_values(data, partial=False):
+    """Validated fields of one part, from camelCase or snake_case keys."""
+    values = {}
+    for field, keys, limit in (('part_no', ('part_no', 'partNo'), 60), ('part_name', ('part_name', 'partName'), 255),
+                               ('material', ('material',), 120), ('remarks', ('remarks',), 255),
+                               ('file_name', ('file_name', 'fileName'), 255), ('file_size', ('file_size', 'fileSize'), 64)):
+        if not partial or any(k in data for k in keys):
+            values[field] = text(data, *keys, limit=limit)
+    if not partial or any(k in data for k in ('file_url', 'fileUrl')):
+        values['file_url'] = str(pick(data, 'file_url', 'fileUrl') or '').strip()
+    if not partial or any(k in data for k in ('thickness_mm', 'thicknessMm')):
+        thickness = pick(data, 'thickness_mm', 'thicknessMm')
+        values['thickness_mm'] = size(data, 'Thickness', 'thickness_mm', 'thicknessMm') if thickness is not None else None
+    if not partial or 'quantity' in data:
+        values['quantity'] = whole(data, 'Quantity', 'quantity', minimum=1) if pick(data, 'quantity') is not None else 1
+    if 'part_name' in values and not values['part_name']:
+        raise Refused('Enter the part name.')
+    return values
+
+
+def next_part_no(job_id, taken):
+    n = len(taken) + 1
+    while f'P-{n:03d}' in taken:
+        n += 1
+    return f'P-{n:03d}'
+
+
+class Parts(Base):
+    """GET ?design_job_id= : the parts (all jobs when not given). POST {design_job_id, parts: [...]} : add parts."""
+
+    def get(self, request):
+        job_id = request.query_params.get('design_job_id') or request.query_params.get('designJobId')
+        parts = DesignPart.objects.prefetch_related('works__uses__sheet')
+        jobs = {j.id: j for j in live_jobs()}
+        if job_id:
+            parts = parts.filter(design_job_id=job_id)
+        return Response({'items': [part_row(p, jobs[p.design_job_id], request.user) for p in parts if p.design_job_id in jobs]})
+
+    @transaction.atomic
+    def post(self, request):
+        d = request.data
+        job_id = text(d, 'design_job_id', 'designJobId', limit=64)
+        job = live_jobs().filter(pk=job_id).first()
+        if not job:
+            raise Refused('Select the design job.')
+        rows = d.get('parts') if isinstance(d.get('parts'), list) else [d]
+        if not rows:
+            raise Refused('Add at least one part.')
+        if len(rows) > 500:
+            raise Refused('Add at most 500 parts at a time.')
+        taken = set(DesignPart.objects.filter(design_job_id=job.id).values_list('part_no', flat=True))
+        who, created = name_of(request.user), []
+        for i, row in enumerate(rows, 1):
+            try:
+                values = part_values(row)
+            except Refused as e:
+                raise Refused(f'Row {i}: {e}')
+            values['part_no'] = values['part_no'] or next_part_no(job.id, taken)
+            if values['part_no'] in taken:
+                raise Refused(f'Row {i}: part no. {values["part_no"]} is already in this job.')
+            taken.add(values['part_no'])
+            created.append(DesignPart.objects.create(design_job_id=job.id, uploaded_by=who, **values))
+        ready = sum(1 for p in created if p.file_url)
+        if ready:
+            notify('nesting', 'New part drawings to cut',
+                   f'{who} uploaded {ready} part drawing(s) for {design_label(job)}.', '/nesting/designs')
+        return Response({'items': [part_row(p, job) for p in created]}, status=201)
+
+
+class PartDetail(Base):
+    """PATCH: change a part (a new file is a new revision). DELETE: only while nothing was cut from it."""
+
+    def part(self, pk):
+        part = DesignPart.objects.prefetch_related('works').filter(pk=pk).first()
+        if not part:
+            raise Refused('This part does not exist.', 404)
+        return part
+
+    @transaction.atomic
+    def patch(self, request, pk):
+        part = self.part(pk)
+        values = part_values(request.data, partial=True)
+        if values.get('part_no') == '':
+            del values['part_no']
+        if 'part_no' in values and values['part_no'] != part.part_no and \
+                DesignPart.objects.filter(design_job_id=part.design_job_id, part_no=values['part_no']).exists():
+            raise Refused(f'Part no. {values["part_no"]} is already in this job.')
+        new_file = 'file_url' in values and values['file_url'] and values['file_url'] != part.file_url
+        for field, value in values.items():
+            setattr(part, field, value)
+        if new_file:
+            part.revision += 1
+            part.uploaded_at, part.uploaded_by = timezone.now(), name_of(request.user)
+            if any(w.status not in (NestingWork.DONE, NestingWork.CANCELLED) for w in part.works.all()):
+                notify('nesting', f'Drawing changed: {part.part_no}',
+                       f'{name_of(request.user)} uploaded revision {part.revision} of {part.part_no} {part.part_name}. '
+                       'Check it before cutting.', '/nesting/designs', 'warning', 'high')
+        part.save()
+        return Response(part_row(part, live_jobs().filter(pk=part.design_job_id).first()))
+
+    def delete(self, request, pk):
+        part = self.part(pk)
+        if any(w.status != NestingWork.CANCELLED for w in part.works.all()):
+            raise Refused('Nesting has already started on this part, so it cannot be deleted.')
+        part.delete()
+        return Response(status=204)
+
+
+class PartStart(Base):
+    """
+    Start cutting one part in one step: choose the sheet(s) from the Nesting Sheet Store and send it for approval.
+    The senior / admin approves it in the approvals list; only then can the part be marked done.
+    """
+
+    @transaction.atomic
+    def post(self, request, pk):
+        part = DesignPart.objects.select_for_update().filter(pk=pk).first()
+        if not part or not part.file_url:
+            raise Refused('This part has no drawing uploaded.', 404)
+        job = live_jobs().filter(pk=part.design_job_id).first()
+        if not job:
+            raise Refused('The design job of this part is closed.')
+        part_works = list(part.works.all())
+        status, cut = part_status(part, part_works)
+        if status == 'cut':
+            raise Refused('This part is already cut.')
+        if open_work(part_works) and status != 'rejected':
+            raise Refused('Cutting of this part is already started.')
+        d, who = request.data, name_of(request.user)
+        sheet = NestingSheet.objects.select_for_update().filter(pk=pick(d, 'sheet_id', 'sheetId')).first()
+        if not sheet:
+            raise Refused('Select the sheet from the Sheet Store.')
+        sheets = whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1)
+        if sheets > sheet.quantity:
+            raise Refused(f'Only {sheet.quantity} sheet(s) of {sheet.sheet_no} are in the store.')
+        qty = whole(d, 'Quantity to cut', 'quantity', minimum=1) if pick(d, 'quantity') is not None else part.quantity - cut
+        work = open_work(part_works)  # a rejected work is sent again with the new sheet
+        if not work:
+            work = NestingWork.objects.create(
+                project_type='internal', project_id=job.project_id, design_job_id=job.id, design_part=part,
+                project_name=design_label(job)[:255], customer_name=job.customer_name[:200],
+                task_name=f'{part.part_no} {part.part_name}'[:255], quantity=qty,
+                material_note=', '.join(x for x in (part.material, f'{part.thickness_mm:g} mm' if part.thickness_mm else '') if x),
+                remarks=text(d, 'remarks', limit=2000), requested_by=who, requested_by_id=str(request.user.id))
+        sheet.quantity -= sheets
+        sheet.save(update_fields=['quantity'])
+        SheetUse.objects.create(work=work, sheet=sheet, quantity=sheets, by=who)
+        StockMovement.objects.create(sheet=sheet, work=work, kind='take', quantity=-sheets, by=who)
+        work.status, work.reject_reason, work.decided_by, work.decided_at = NestingWork.REQUESTED, '', '', None
+        work.requested_by, work.requested_by_id = who, str(request.user.id)
+        work.save()
+        notify('projects', 'Plate cutting needs your approval',
+               f'{who}: {part.part_no} {part.part_name} x {work.quantity} on {sheet.sheet_no} '
+               f'({sheet.material} {sheet.thickness_mm:g} mm) - {design_label(job)}.', '/nesting/cutting', 'approval_request', 'high')
+        part = DesignPart.objects.prefetch_related('works__uses__sheet').get(pk=part.pk)
+        return Response(part_row(part, job, request.user))

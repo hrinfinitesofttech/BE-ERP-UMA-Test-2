@@ -1,6 +1,7 @@
 """
 Nesting & Plate Cutting.
 
+    DesignPart    one part of a design job (its own drawing file), uploaded by Design, cut by Nesting
     NestingWork   a cutting work: planning (nesting, plate chosen) -> requested (waiting for approval)
                   -> accepted / rejected -> cutting -> done
     NestingSheet  the Nesting sheet store: one row per lot of identical sheets (or left-over pieces)
@@ -54,6 +55,7 @@ class NestingWork(models.Model):
     project_type = models.CharField(max_length=10, default='internal')      # internal, external
     project_id = models.CharField(max_length=64, blank=True, default='')
     design_job_id = models.CharField(max_length=64, blank=True, default='')  # the uploaded design being cut
+    design_part = models.ForeignKey('DesignPart', null=True, blank=True, on_delete=models.SET_NULL, related_name='works')
     project_name = models.CharField(max_length=255, blank=True, default='')
     customer_name = models.CharField(max_length=200, blank=True, default='')  # external work
     task_name = models.CharField(max_length=255)                              # what to cut (part / shape)
@@ -107,3 +109,30 @@ class StockMovement(models.Model):
 
     class Meta:
         ordering = ['-at', '-id']
+
+
+class DesignPart(models.Model):
+    """
+    One part of a machine, with its own drawing. Design uploads parts one by one (a machine can have hundreds);
+    each one shows up for Nesting at once, and Production sees when it is cut.
+    """
+    design_job_id = models.CharField(max_length=64, db_index=True)
+    part_no = models.CharField(max_length=60)
+    part_name = models.CharField(max_length=255)
+    material = models.CharField(max_length=120, blank=True, default='')
+    thickness_mm = models.FloatField(null=True, blank=True)
+    quantity = models.IntegerField(default=1)                  # pieces needed for the job
+    file_name = models.CharField(max_length=255, blank=True, default='')
+    file_url = models.TextField(blank=True, default='')
+    file_size = models.CharField(max_length=64, blank=True, default='')
+    revision = models.IntegerField(default=0)                  # goes up each time the drawing is replaced
+    remarks = models.CharField(max_length=255, blank=True, default='')
+    uploaded_by = models.CharField(max_length=150, blank=True, default='')
+    uploaded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['design_job_id', 'part_no', 'id']
+        constraints = [models.UniqueConstraint(fields=['design_job_id', 'part_no'], name='one_part_no_per_design')]
+
+    def __str__(self):
+        return f'{self.part_no} {self.part_name}'
