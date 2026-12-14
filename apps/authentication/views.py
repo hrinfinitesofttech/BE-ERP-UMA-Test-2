@@ -281,7 +281,8 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         if not (is_super_admin(user) and self.request.query_params.get('includeDeleted') in ('1', 'true')):
             qs = qs.filter(deleted_at__isnull=True)
 
-        return qs.order_by('-date_joined', '-id')
+        # the department of each person is shown: fetch it in the same query, not one query per person
+        return qs.select_related('department', 'role_profile').order_by('-date_joined', '-id')
 
     @action(detail=False, methods=['get'])
     def directory(self, request):

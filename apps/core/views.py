@@ -138,6 +138,17 @@ class AuditLogViewSet(viewsets.ModelViewSet):
     serializer_class = AuditLogSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def list(self, request, *args, **kwargs):
+        # ?limit=N: only the latest N entries (the log only grows; the app needs the recent part at sign-in)
+        try:
+            limit = int(request.query_params.get('limit') or 0)
+        except ValueError:
+            limit = 0
+        if limit <= 0:
+            return super().list(request, *args, **kwargs)
+        rows = self.filter_queryset(self.get_queryset())[:min(limit, 5000)]
+        return Response(self.get_serializer(rows, many=True).data)
+
     def create(self, request, *args, **kwargs):
         try:
             return super().create(request, *args, **kwargs)
