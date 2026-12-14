@@ -1,3 +1,4 @@
+import re
 from rest_framework.parsers import MultiPartParser
 from . import bom_excel
 from apps.core.approval_routes import find_user
@@ -42,6 +43,37 @@ from .serializers import (
 )
 
 # Auto-migration / Schema ensure logic for production SQLite compatibility
+
+PLACEHOLDER_PROJECT = 'PRJ-2026-0001'
+
+
+def project_ref_for_job(job_number, remarks=''):
+    """The project a design job belongs to, read from its number (DES-PRJ-2026-0803-1) or its note
+    ("From Project Planning (PRJ-2026-0803)"). Empty when neither says."""
+    m = re.match(r'^DES-(PRJ-\d{4}-\d+)-\d+$', str(job_number or ''))
+    if m:
+        return m.group(1)
+    m = re.search(r'\((PRJ-\d{4}-\d+)\)', str(remarks or ''))
+    return m.group(1) if m else ''
+
+
+def project_for_new_job(job_id, data):
+    """Project fields for a design job the server creates because it did not have it yet (a job first saved by
+    approving or updating it). Taken from what was sent, else from the job's number or note and the project
+    itself; the old fixed fallback (PRJ-2026-0001 / Customer / Custom Equipment) put many different jobs
+    under one made-up project, where the screens showed them as one row."""
+    from apps.projects.models import ProjectJobMaster
+    get = lambda *keys: next((data.get(k) for k in keys if data.get(k)), '')
+    ref = get('projectId', 'project_id') or project_ref_for_job(job_id, get('remarks'))
+    prj = ProjectJobMaster.objects.filter(Q(id=ref) | Q(project_number=ref)).first() if ref else None
+    return {
+        'project_id': (prj.id if prj else ref) or PLACEHOLDER_PROJECT,
+        'job_number': get('jobNumber', 'job_number') or (prj.job_number if prj else ''),
+        'customer_id': get('customerId', 'customer_id') or (prj.customer_id if prj else 'CUST-001'),
+        'customer_name': get('customerName', 'customer_name') or (prj.customer_name if prj else 'Customer'),
+        'product_name': get('productName', 'product_name') or (prj.product_name if prj else 'Custom Equipment'),
+    }
+
 def _ensure_designer_schema():
     try:
         from django.db import connection
@@ -202,11 +234,7 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             job = DesignJob.objects.create(
                 id=job_id,
                 design_job_number=data.get('designJobNumber') or data.get('design_job_number') or job_id,
-                project_id=data.get('projectId') or data.get('project_id') or 'PRJ-2026-0001',
-                job_number=data.get('jobNumber') or data.get('job_number') or '',
-                customer_id=data.get('customerId') or data.get('customer_id') or 'CUST-001',
-                customer_name=data.get('customerName') or data.get('customer_name') or 'Customer',
-                product_name=data.get('productName') or data.get('product_name') or 'Custom Equipment',
+                **project_for_new_job(job_id, data),
                 delivery_date=data.get('deliveryDate') or data.get('delivery_date') or datetime.now().strftime('%Y-%m-%d'),
                 created_date=data.get('createdDate') or data.get('created_date') or datetime.now().strftime('%Y-%m-%d'),
                 assigned_designer=data.get('assignedDesigner') or data.get('assigned_designer') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', '')),
@@ -294,11 +322,7 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             job = DesignJob.objects.create(
                 id=job_id,
                 design_job_number=request.data.get('designJobNumber') or job_id,
-                project_id=request.data.get('projectId') or 'PRJ-2026-0001',
-                job_number=request.data.get('jobNumber') or '',
-                customer_id=request.data.get('customerId') or 'CUST-001',
-                customer_name=request.data.get('customerName') or 'Customer',
-                product_name=request.data.get('productName') or 'Custom Equipment',
+                **project_for_new_job(job_id, request.data),
                 delivery_date=request.data.get('deliveryDate') or datetime.now().strftime('%Y-%m-%d'),
                 created_date=request.data.get('createdDate') or datetime.now().strftime('%Y-%m-%d'),
                 assigned_designer=request.data.get('assignedDesigner') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', '')),
@@ -371,11 +395,7 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             job = DesignJob.objects.create(
                 id=job_id,
                 design_job_number=request.data.get('designJobNumber') or job_id,
-                project_id=request.data.get('projectId') or 'PRJ-2026-0001',
-                job_number=request.data.get('jobNumber') or '',
-                customer_id=request.data.get('customerId') or 'CUST-001',
-                customer_name=request.data.get('customerName') or 'Customer',
-                product_name=request.data.get('productName') or 'Custom Equipment',
+                **project_for_new_job(job_id, request.data),
                 delivery_date=request.data.get('deliveryDate') or datetime.now().strftime('%Y-%m-%d'),
                 created_date=request.data.get('createdDate') or datetime.now().strftime('%Y-%m-%d'),
                 assigned_designer=request.data.get('assignedDesigner') or (getattr(request.user, 'name', '') or getattr(request.user, 'username', '')),
@@ -433,11 +453,7 @@ class DesignJobViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             job = DesignJob.objects.create(
                 id=job_id,
                 design_job_number=request.data.get('designJobNumber') or request.data.get('design_job_number') or job_id,
-                project_id=request.data.get('projectId') or request.data.get('project_id') or 'PRJ-2026-0001',
-                job_number=request.data.get('jobNumber') or request.data.get('job_number') or '',
-                customer_id=request.data.get('customerId') or request.data.get('customer_id') or 'CUST-001',
-                customer_name=request.data.get('customerName') or request.data.get('customer_name') or 'Customer',
-                product_name=request.data.get('productName') or request.data.get('product_name') or 'Custom Equipment',
+                **project_for_new_job(job_id, request.data),
                 machine_type=request.data.get('machineType') or request.data.get('machine_type') or 'Process Equipment',
                 quantity=int(request.data.get('quantity') or 1),
                 delivery_date=request.data.get('deliveryDate') or request.data.get('delivery_date') or datetime.now().strftime('%Y-%m-%d'),
