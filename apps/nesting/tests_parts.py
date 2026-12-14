@@ -59,6 +59,23 @@ class DesignPartFlowTests(TestCase):
         self.assertEqual(self.add({'partNo': 'A1', 'partName': 'Copy'}).status_code, 400)
         self.assertEqual(self.add({'partName': ''}).status_code, 400)
 
+    def test_parts_listed_first_and_drawings_uploaded_one_by_one(self):
+        res = self.add(*[{'partName': f'Part {n}', 'quantity': 2} for n in range(1, 4)])   # no drawings yet
+        self.assertEqual(res.status_code, 201, res.content)
+        first = res.json()['items'][0]
+        self.assertEqual(first['status'], 'design_pending')
+        # Design sees all three; Nesting sees none until a drawing is uploaded
+        self.assertEqual(len(self.api.get('/api/nesting/parts/?designJobId=D1&pending=1').json()['items']), 3)
+        self.assertEqual(self.api.get('/api/nesting/parts/?designJobId=D1').json()['items'], [])
+        self.assertEqual(self.api.post(f"/api/nesting/parts/{first['id']}/start/", {}, format='json').status_code, 404)
+
+        row = self.api.patch(f"/api/nesting/parts/{first['id']}/", {'fileUrl': '/p1/', 'fileName': 'p1.dxf'}, format='json').json()
+        self.assertEqual((row['status'], row['revision']), ('ready', 0))       # the first drawing is not a revision
+        self.assertEqual([p['id'] for p in self.api.get('/api/nesting/parts/?designJobId=D1').json()['items']], [first['id']])
+        row = self.api.patch(f"/api/nesting/parts/{first['id']}/", {'fileUrl': '/p1b/'}, format='json').json()
+        self.assertEqual(row['revision'], 1)
+        self.assertEqual(self.api.patch(f"/api/nesting/parts/{first['id']}/", {'fileUrl': ''}, format='json').status_code, 400)
+
 
 class PartStartTests(TestCase):
     """Start = pick a store sheet and send for approval; cutting is marked done only after approval."""
@@ -100,3 +117,64 @@ class PartStartTests(TestCase):
         self.assertEqual(self.status()['status'], 'cut')
         stock = self.worker_api.get('/api/nesting/sheets/').json()['items'][0]['quantity']
         self.assertEqual(stock, 1)   # two sheets taken, one each time it was sent
+
+
+class ReusableStockTests(TestCase):
+    """Left-over pieces from cutting go back into the store and are used again like any sheet."""
+
+    def setUp(self):
+        self.boss = User.objects.create(id='ADM', username='boss', role_type='admin')
+        self.api = APIClient()
+        self.api.force_authenticate(self.boss)
+        design('D1')
+        self.parts = self.api.post('/api/nesting/parts/', {'designJobId': 'D1', 'parts': [
+            {'partName': 'Rib', 'quantity': 4, 'material': 'MS', 'thicknessMm': 5, 'fileUrl': '/f/'},
+            {'partName': 'Gusset', 'quantity': 2, 'material': 'MS', 'thicknessMm': 5, 'fileUrl': '/g/'}]},
+            format='json').json()['items']
+        self.sheet = self.api.post('/api/nesting/sheets/', {'material': 'MS', 'thicknessMm': 5, 'lengthMm': 2500,
+                                                            'widthMm': 1250, 'quantity': 3}, format='json').json()
+
+    def start(self, part, sheet, sheets=1):
+        res = self.api.post(f"/api/nesting/parts/{part['id']}/start/", {'sheetId': sheet['id'], 'sheets': sheets}, format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        work = res.json()['openWork']['id']
+        self.api.post(f'/api/nesting/works/{work}/accept/', {}, format='json')
+        return work
+
+    def stock(self):
+        return {s['sheetNo']: s for s in self.api.get('/api/nesting/sheets/').json()['items']}
+
+    def test_done_puts_left_overs_back_and_they_are_used_again(self):
+        work = self.start(self.parts[0], self.sheet, sheets=2)
+        done = f'/api/nesting/works/{work}/done/'
+        # cannot hand back every sheet: one was cut; a half-filled left-over row is refused
+        self.assertEqual(self.api.post(done, {'quantity': 4, 'returned': 2}, format='json').status_code, 400)
+        self.assertEqual(self.api.post(done, {'quantity': 4, 'offcuts': [{'lengthMm': 600}]}, format='json').status_code, 400)
+        res = self.api.post(done, {'quantity': 4, 'returned': 1, 'offcuts': [
+            {'lengthMm': 800, 'widthMm': 400, 'quantity': 2}, {'lengthMm': '', 'widthMm': '', 'quantity': ''}]}, format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()['status'], 'done')
+
+        stock = self.stock()
+        self.assertEqual(stock[self.sheet['sheetNo']]['quantity'], 2)      # 3 - 2 taken + 1 unused put back
+        piece = next(s for s in stock.values() if s['isOffcut'])
+        self.assertEqual((piece['material'], piece['thicknessMm'], piece['lengthMm'], piece['widthMm'], piece['quantity'],
+                          piece['parentNo']), ('MS', 5.0, 800.0, 400.0, 2, self.sheet['sheetNo']))
+
+        # the next part is cut from the left-over piece: it comes off the reusable stock
+        work = self.start(self.parts[1], piece)
+        self.assertEqual(self.stock()[piece['sheetNo']]['quantity'], 1)
+        self.api.post(f'/api/nesting/works/{work}/done/', {'quantity': 2}, format='json')
+        kinds = [m['kind'] for m in self.api.get('/api/nesting/sheets/').json()['history']]
+        self.assertIn('offcut', kinds)
+        self.assertIn('return', kinds)
+
+    def test_reusable_piece_added_by_hand(self):
+        url = '/api/nesting/sheets/'
+        self.assertEqual(self.api.post(url, {'material': 'SS 304', 'thicknessMm': 3, 'quantity': 1, 'isOffcut': True},
+                                       format='json').status_code, 400)   # a piece needs its size
+        res = self.api.post(url, {'material': 'SS 304', 'thicknessMm': 3, 'lengthMm': 500, 'widthMm': 300,
+                                  'quantity': 3, 'isOffcut': True}, format='json')
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertTrue(res.json()['isOffcut'])
+        self.assertTrue(res.json()['sheetNo'].startswith('LP-'))

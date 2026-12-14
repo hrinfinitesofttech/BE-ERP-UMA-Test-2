@@ -311,6 +311,13 @@ class WorkAction(Base):
                 left = work.quantity - work.done_qty
                 if qty > left:
                     raise Refused(f'Only {left} are still to be cut.')
+                unused = whole(d, 'Unused sheets', 'returned', 'returned_sheets', 'returnedSheets')
+                pieces = left_over_pieces(d)
+                if unused or pieces:
+                    out = [u for u in work.uses.select_related('sheet').order_by('-id') if u.quantity > u.returned_qty]
+                    if unused >= sum(u.quantity - u.returned_qty for u in out):
+                        raise Refused('At least one sheet was used for this cutting. Put back fewer unused sheets.')
+                    put_back(out[0], unused, pieces, who)   # the plate taken last is the one on the machine
                 work.done_qty += qty
                 if work.done_qty >= work.quantity:
                     work.status, work.done_by, work.done_at = NestingWork.DONE, who, timezone.now()
@@ -333,6 +340,45 @@ class WorkAction(Base):
         return Response(work_row(works().get(pk=work.pk)))
 
 
+def left_over_pieces(d):
+    """Reusable pieces left after cutting: [{length_mm, width_mm, quantity}, ...] -> [(length, width, pieces)]."""
+    rows = pick(d, 'offcuts', 'leftovers') or []
+    if not isinstance(rows, list):
+        raise Refused('Left-over pieces must be a list.')
+    pieces = []
+    for n, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        qty = whole(row, f'Left-over row {n}: pieces', 'quantity', 'offcut_quantity', 'offcutQuantity')
+        length = size(row, f'Left-over row {n}: length', 'length_mm', 'lengthMm', 'offcut_length_mm', 'offcutLengthMm')
+        width = size(row, f'Left-over row {n}: width', 'width_mm', 'widthMm', 'offcut_width_mm', 'offcutWidthMm')
+        if not qty and not length and not width:
+            continue                                # an empty row on the form
+        if not qty or not (length and width):
+            raise Refused(f'Left-over row {n}: enter the length, width and number of pieces.')
+        pieces.append((length, width, qty))
+    return pieces
+
+
+def put_back(use, full, pieces, who):
+    """Whole sheets go back on their lot; each left-over piece becomes reusable stock of the same material."""
+    if full > use.quantity - use.returned_qty:
+        raise Refused(f'Only {use.quantity - use.returned_qty} sheet(s) of {use.sheet.sheet_no} are still out.')
+    sheet = NestingSheet.objects.select_for_update().get(pk=use.sheet_id)
+    if full:
+        sheet.quantity += full
+        sheet.save(update_fields=['quantity'])
+        use.returned_qty += full
+        use.save(update_fields=['returned_qty'])
+        StockMovement.objects.create(sheet=sheet, work=use.work, kind='return', quantity=full, by=who)
+    for length, width, qty in pieces:
+        offcut = NestingSheet.objects.create(
+            material=sheet.material, grade=sheet.grade, thickness_mm=sheet.thickness_mm, length_mm=length,
+            width_mm=width, quantity=qty, is_offcut=True, parent=sheet, location=sheet.location, created_by=who)
+        StockMovement.objects.create(sheet=offcut, work=use.work, kind='offcut', quantity=qty, by=who,
+                                     remarks=f'Left over from {sheet.sheet_no}')
+
+
 class UseReturn(Base):
     """Put back what was not used: whole sheets and / or left-over pieces."""
 
@@ -350,23 +396,9 @@ class UseReturn(Base):
         pieces = whole(d, 'Left-over pieces', 'offcut_quantity', 'offcutQuantity')
         if not full and not pieces:
             raise Refused('Enter the sheets or the left-over pieces you are putting back.')
-        if full > use.quantity - use.returned_qty:
-            raise Refused(f'Only {use.quantity - use.returned_qty} sheet(s) are still out.')
         if pieces and not (length and width):
             raise Refused('Enter the length and width of the left-over piece.')
-        sheet = NestingSheet.objects.select_for_update().get(pk=use.sheet_id)
-        if full:
-            sheet.quantity += full
-            sheet.save(update_fields=['quantity'])
-            use.returned_qty += full
-            use.save(update_fields=['returned_qty'])
-            StockMovement.objects.create(sheet=sheet, work=use.work, kind='return', quantity=full, by=who)
-        if pieces:
-            offcut = NestingSheet.objects.create(
-                material=sheet.material, grade=sheet.grade, thickness_mm=sheet.thickness_mm, length_mm=length,
-                width_mm=width, quantity=pieces, is_offcut=True, parent=sheet, location=sheet.location, created_by=who)
-            StockMovement.objects.create(sheet=offcut, work=use.work, kind='offcut', quantity=pieces, by=who,
-                                         remarks=f'Left over from {sheet.sheet_no}')
+        put_back(use, full, [(length, width, pieces)] if pieces else [], who)
         return Response(work_row(works().get(pk=use.work_id)))
 
 
@@ -390,11 +422,16 @@ class Sheets(Base):
         if not material or not thickness:
             raise Refused('Enter the material and thickness.')
         qty = whole(d, 'Number of sheets', 'quantity', minimum=1)
+        reusable = str(pick(d, 'is_offcut', 'isOffcut') or '').lower() in ('1', 'true', 'yes', 'on')
+        length, width = size(d, 'Length', 'length_mm', 'lengthMm'), size(d, 'Width', 'width_mm', 'widthMm')
+        if reusable and not (length and width):
+            raise Refused('Enter the length and width of the reusable piece.')
         sheet = NestingSheet.objects.create(
-            material=material, grade=text(d, 'grade', limit=60), thickness_mm=thickness,
-            length_mm=size(d, 'Length', 'length_mm', 'lengthMm'), width_mm=size(d, 'Width', 'width_mm', 'widthMm'),
-            quantity=qty, location=text(d, 'location', limit=100), remarks=text(d, 'remarks'), created_by=who)
-        StockMovement.objects.create(sheet=sheet, kind='add', quantity=qty, by=who, remarks=sheet.remarks)
+            material=material, grade=text(d, 'grade', limit=60), thickness_mm=thickness, length_mm=length, width_mm=width,
+            quantity=qty, is_offcut=reusable, location=text(d, 'location', limit=100), remarks=text(d, 'remarks'),
+            created_by=who)
+        StockMovement.objects.create(sheet=sheet, kind='offcut' if reusable else 'add', quantity=qty, by=who,
+                                     remarks=sheet.remarks)
         return Response(sheet_row(sheet), status=201)
 
 
@@ -436,11 +473,13 @@ def open_work(part_works):
 
 def part_status(part, part_works):
     """
-    ready (drawing uploaded, nothing started) / nesting (plate being chosen) / waiting (for approval) /
-    rejected / cutting (approved) / partly_cut / cut.
+    design_pending (listed by Design, drawing not uploaded yet) / ready (drawing uploaded, nothing started) /
+    nesting (plate being chosen) / waiting (for approval) / rejected / cutting (approved) / partly_cut / cut.
     """
     live = [w for w in part_works if w.status != NestingWork.CANCELLED]
     cut = sum(w.done_qty for w in live)
+    if not part.file_url and not live:
+        return 'design_pending', 0
     if cut >= part.quantity:
         return 'cut', cut
     work = open_work(live)
@@ -507,11 +546,17 @@ def next_part_no(job_id, taken):
 
 
 class Parts(Base):
-    """GET ?design_job_id= : the parts (all jobs when not given). POST {design_job_id, parts: [...]} : add parts."""
+    """
+    GET ?design_job_id= : the parts (all jobs when not given). Parts whose drawing is not uploaded yet are only for
+    Design (?pending=1); Nesting and Production see a part once its drawing is there.
+    POST {design_job_id, parts: [...]} : add parts, with or without their drawing.
+    """
 
     def get(self, request):
         job_id = request.query_params.get('design_job_id') or request.query_params.get('designJobId')
         parts = DesignPart.objects.prefetch_related('works__uses__sheet')
+        if request.query_params.get('pending') not in ('1', 'true'):
+            parts = parts.exclude(file_url='')
         jobs = {j.id: j for j in live_jobs()}
         if job_id:
             parts = parts.filter(design_job_id=job_id)
@@ -567,9 +612,19 @@ class PartDetail(Base):
                 DesignPart.objects.filter(design_job_id=part.design_job_id, part_no=values['part_no']).exists():
             raise Refused(f'Part no. {values["part_no"]} is already in this job.')
         new_file = 'file_url' in values and values['file_url'] and values['file_url'] != part.file_url
+        first_file = new_file and not part.file_url
+        if 'file_url' in values and not values['file_url'] and part.file_url:
+            raise Refused('The drawing can be replaced, not removed.')
         for field, value in values.items():
             setattr(part, field, value)
-        if new_file:
+        if first_file:
+            # the drawing of a part listed earlier: from now on Nesting can cut it
+            part.uploaded_at, part.uploaded_by = timezone.now(), name_of(request.user)
+            job = live_jobs().filter(pk=part.design_job_id).first()
+            notify('nesting', 'New part drawing to cut',
+                   f'{name_of(request.user)} uploaded {part.part_no} {part.part_name}'
+                   f'{f" for {design_label(job)}" if job else ""}.', '/nesting/cutting')
+        elif new_file:
             part.revision += 1
             part.uploaded_at, part.uploaded_by = timezone.now(), name_of(request.user)
             if any(w.status not in (NestingWork.DONE, NestingWork.CANCELLED) for w in part.works.all()):
