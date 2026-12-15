@@ -11,5 +11,6 @@ urlpatterns = [
     path('works/<int:pk>/<str:action>/', views.WorkAction.as_view()),
     path('uses/<int:pk>/return/', views.UseReturn.as_view()),
     path('sheets/', views.Sheets.as_view()),
+    path('sheets/<int:pk>/', views.SheetDetail.as_view()),
     path('sheets/<int:pk>/stock/', views.SheetStock.as_view()),
 ]

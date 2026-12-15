@@ -101,7 +101,7 @@ class SheetUse(models.Model):
 class StockMovement(models.Model):
     sheet = models.ForeignKey(NestingSheet, on_delete=models.CASCADE, related_name='movements')
     work = models.ForeignKey(NestingWork, null=True, blank=True, on_delete=models.SET_NULL, related_name='movements')
-    kind = models.CharField(max_length=10)             # add, take, return, offcut, adjust
+    kind = models.CharField(max_length=10)             # add, take, return, offcut, adjust, edit
     quantity = models.IntegerField()                   # + into the store, - out of it
     by = models.CharField(max_length=150, blank=True, default='')
     at = models.DateTimeField(auto_now_add=True)

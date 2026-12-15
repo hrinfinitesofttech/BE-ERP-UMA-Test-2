@@ -456,6 +456,71 @@ class SheetStock(Base):
         return Response(sheet_row(sheet))
 
 
+class SheetDetail(Base):
+    """Change everything about a lot in the store: sheet no., material, grade, thickness, size, stock and location."""
+
+    FIELDS = [('sheet_no', 'Sheet no.'), ('material', 'Material'), ('grade', 'Grade'), ('thickness_mm', 'Thickness'),
+              ('length_mm', 'Length'), ('width_mm', 'Width'), ('location', 'Location'), ('remarks', 'Remarks')]
+
+    @transaction.atomic
+    def patch(self, request, pk):
+        sheet = NestingSheet.objects.select_for_update().filter(pk=pk).first()
+        if not sheet:
+            raise Refused('This sheet does not exist.', 404)
+        d, who = request.data, name_of(request.user)
+        has = lambda *keys: any(k in d for k in keys)
+        new = {}
+        if has('sheet_no', 'sheetNo'):
+            no = text(d, 'sheet_no', 'sheetNo', limit=30)
+            if not no:
+                raise Refused('Enter the sheet no.')
+            if NestingSheet.objects.filter(sheet_no__iexact=no).exclude(pk=sheet.pk).exists():
+                raise Refused(f'Sheet no. {no} is already used by another sheet.')
+            new['sheet_no'] = no
+        if has('material'):
+            new['material'] = text(d, 'material', limit=60)
+            if not new['material']:
+                raise Refused('Enter the material.')
+        if has('grade'):
+            new['grade'] = text(d, 'grade', limit=60)
+        if has('thickness_mm', 'thicknessMm'):
+            new['thickness_mm'] = size(d, 'Thickness', 'thickness_mm', 'thicknessMm')
+            if not new['thickness_mm']:
+                raise Refused('Enter the thickness.')
+        if has('length_mm', 'lengthMm'):
+            new['length_mm'] = size(d, 'Length', 'length_mm', 'lengthMm')
+        if has('width_mm', 'widthMm'):
+            new['width_mm'] = size(d, 'Width', 'width_mm', 'widthMm')
+        if has('location'):
+            new['location'] = text(d, 'location', limit=100)
+        if has('remarks'):
+            new['remarks'] = text(d, 'remarks')
+        if sheet.is_offcut and not (new.get('length_mm', sheet.length_mm) and new.get('width_mm', sheet.width_mm)):
+            raise Refused('Enter the length and width of the reusable piece.')
+
+        changed = []
+        for field, label in self.FIELDS:
+            if field in new and new[field] != getattr(sheet, field):
+                changed.append(f'{label} {getattr(sheet, field) or "-"} -> {new[field] or "-"}')
+                setattr(sheet, field, new[field])
+        if changed:
+            sheet.save()
+            StockMovement.objects.create(sheet=sheet, kind='edit', quantity=0, by=who, remarks='; '.join(changed)[:255])
+
+        if has('quantity'):
+            count = whole(d, 'Sheets in store', 'quantity')
+            change = count - sheet.quantity
+            if change:
+                note = text(d, 'reason', 'stock_reason', 'stockReason')
+                if change < 0 and not note:
+                    raise Refused('Write why the stock is being reduced.')
+                sheet.quantity = count
+                sheet.save(update_fields=['quantity'])
+                StockMovement.objects.create(sheet=sheet, kind='add' if change > 0 else 'adjust', quantity=change,
+                                             by=who, remarks=note)
+        return Response(sheet_row(NestingSheet.objects.select_related('parent').get(pk=sheet.pk)))
+
+
 # ------------------------------------------------------------------------------------------------- design parts
 
 def part_cut_qty(part):

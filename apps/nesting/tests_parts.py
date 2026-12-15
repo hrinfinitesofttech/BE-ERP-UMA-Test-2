@@ -184,3 +184,28 @@ class ReusableStockTests(TestCase):
         self.assertEqual(res.status_code, 201, res.content)
         self.assertTrue(res.json()['isOffcut'])
         self.assertTrue(res.json()['sheetNo'].startswith('LP-'))
+
+    def test_every_detail_of_a_sheet_can_be_changed(self):
+        sheet = self.api.post('/api/nesting/sheets/', {'material': 'MS', 'thicknessMm': 3, 'lengthMm': 2500,
+                                                       'widthMm': 1250, 'quantity': 5, 'location': 'Rack A'},
+                              format='json').json()
+        other = self.api.post('/api/nesting/sheets/', {'material': 'MS', 'thicknessMm': 5, 'quantity': 1},
+                              format='json').json()
+        url = f"/api/nesting/sheets/{sheet['id']}/"
+        res = self.api.patch(url, {'sheetNo': 'SH-OLD-7', 'material': 'SS 304', 'grade': '2B', 'thicknessMm': 4,
+                                   'lengthMm': 3000, 'widthMm': 1500, 'location': 'Rack C', 'quantity': 8},
+                             format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        row = res.json()
+        self.assertEqual((row['sheetNo'], row['material'], row['grade'], row['thicknessMm'], row['lengthMm'],
+                          row['widthMm'], row['location'], row['quantity']),
+                         ('SH-OLD-7', 'SS 304', '2B', 4, 3000, 1500, 'Rack C', 8))
+        kinds = [m['kind'] for m in self.api.get('/api/nesting/sheets/').json()['history']]
+        self.assertIn('edit', kinds)
+        self.assertIn('add', kinds)
+        # a sheet no. used by another sheet, an empty material, and a reduction without a reason are refused
+        self.assertEqual(self.api.patch(url, {'sheetNo': other['sheetNo']}, format='json').status_code, 400)
+        self.assertEqual(self.api.patch(url, {'material': ''}, format='json').status_code, 400)
+        self.assertEqual(self.api.patch(url, {'quantity': 2}, format='json').status_code, 400)
+        res = self.api.patch(url, {'quantity': 2, 'reason': 'Counted again'}, format='json')
+        self.assertEqual(res.json()['quantity'], 2)
