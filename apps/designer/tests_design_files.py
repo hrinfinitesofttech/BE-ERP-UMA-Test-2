@@ -42,6 +42,19 @@ class DesignFileTests(APITestCase):
         self.assertEqual(body['storedSize'], 256)
         self.assertEqual(self.client.get(body['path']).content, content)
 
+    def test_file_stored_earlier_with_lzma_still_downloads(self):
+        import lzma
+        from .design_files import download_path
+        record = DesignFile.objects.create(name='old.dxf', size=len(DXF), stored_size=1, sha256='x', compressed=True,
+                                           data=lzma.compress(DXF, preset=6))
+        self.assertEqual(self.client.get(download_path(record)).content, DXF)
+
+    def test_pdf_is_not_packed_again(self):
+        content = b'%PDF-1.4 ' + b'a' * 5000
+        body = self.upload('drawing.pdf', content).json()
+        self.assertEqual(body['storedSize'], len(content))
+        self.assertEqual(self.client.get(body['path']).content, content)
+
     def test_job_made_from_planning_can_be_saved(self):
         # the shape the Design Jobs page sends for a job that so far existed only as a planning task
         response = self.client.post('/api/designer/jobs/', {

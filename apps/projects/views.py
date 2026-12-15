@@ -160,9 +160,11 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 while ProjectJobMaster.all_objects.filter(id=p_code).exists():
                     p_code = num_setting.generate_next_number(increment=True)
             else:
-                # UTF-<year>-<3 digits>, counted within this year's numbers
+                # UTF-<year>-<3 digits>: the next number after the highest one of this year
                 prefix = f"UTF-{datetime.now().year % 100:02d}-"
-                next_num = ProjectJobMaster.all_objects.filter(id__startswith=prefix).count() + 1
+                used = [int(v[len(prefix):]) for v in ProjectJobMaster.all_objects.filter(id__startswith=prefix).values_list('id', flat=True)
+                        if v[len(prefix):].isdigit()]
+                next_num = max(used, default=0) + 1
                 p_code = f"{prefix}{next_num:03d}"
                 while ProjectJobMaster.all_objects.filter(id=p_code).exists():
                     next_num += 1
