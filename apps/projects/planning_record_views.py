@@ -10,6 +10,7 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
 from apps.core.softdelete import SoftDeleteViewSetMixin
+from .data_reset import last_reset
 from .models import ProjectPlanningRecordStore
 
 
@@ -55,6 +56,11 @@ class ProjectPlanningRecordViewSet(SoftDeleteViewSetMixin, viewsets.ViewSet):
         obj = ProjectPlanningRecordStore.all_objects.filter(id=rid).first()
         created = obj is None
         if created:
+            # a browser still holding a plan from before the shop-floor data was cleared must not bring it back
+            reset = last_reset()
+            made = str(body.get('createdAt') or body.get('created_at') or '')
+            if reset and made and made[:19] < reset.strftime('%Y-%m-%dT%H:%M:%S'):
+                return Response({'error': 'This plan is from before the data was cleared.'}, status=409)
             obj = ProjectPlanningRecordStore(id=rid)
         obj.data = body
         obj.planning_number = str(body.get('planningNumber') or obj.planning_number or '')
