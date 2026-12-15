@@ -129,7 +129,7 @@ class Command(BaseCommand):
         for i, r in enumerate(rows):
             customer = customers.get(name_key(r.get('customer_name'))) if r.get('customer_name') else None
             linked += bool(customer)
-            done = bool(r.get('dispatch_date')) or int(r.get('year') or 0) < date.today().year
+            done = True                                     # the list holds past jobs: every one is finished
             spec = []
             if r.get('material'):
                 spec.append(f"Material: {r['material']}")

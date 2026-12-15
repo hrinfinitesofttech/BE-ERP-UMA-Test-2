@@ -85,7 +85,7 @@ class ResetAndImportTests(APITestCase):
         self.assertIn('Heat exchanger', old.specification)
         new = ProjectJobMaster.objects.get(id='UTF-26-199')
         self.assertEqual((new.customer_id, new.customer_name, new.current_status, new.job_number),
-                         ('', 'Colourflex', 'production', 'UTF -26-199'))
+                         ('', 'Colourflex', 'completed', 'UTF -26-199'))
         self.assertLess(old.created_at, new.created_at)
         # numbering continues after the highest number of the sheet
         self.setting.refresh_from_db()
