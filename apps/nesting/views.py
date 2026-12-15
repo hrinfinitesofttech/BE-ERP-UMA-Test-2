@@ -93,6 +93,7 @@ def sheet_row(s):
         'id': s.id, 'sheet_no': s.sheet_no, 'material': s.material, 'grade': s.grade, 'thickness_mm': s.thickness_mm,
         'length_mm': s.length_mm, 'width_mm': s.width_mm, 'quantity': s.quantity, 'is_offcut': s.is_offcut,
         'parent_no': s.parent.sheet_no if s.parent else '', 'location': s.location, 'remarks': s.remarks,
+        'customer_name': s.customer_name, 'project_id': s.project_id, 'owner': 'customer' if s.customer_name else 'company',
     }
 
 
@@ -100,7 +101,7 @@ def use_row(u):
     return {
         'id': u.id, 'sheet_id': u.sheet_id, 'sheet_no': u.sheet.sheet_no, 'material': u.sheet.material,
         'thickness_mm': u.sheet.thickness_mm, 'length_mm': u.sheet.length_mm, 'width_mm': u.sheet.width_mm,
-        'quantity': u.quantity, 'returned_qty': u.returned_qty, 'used_qty': u.quantity - u.returned_qty,
+        'customer_name': u.sheet.customer_name, 'quantity': u.quantity, 'returned_qty': u.returned_qty, 'used_qty': u.quantity - u.returned_qty,
         'by': u.by, 'at': u.at,
         'offcuts': [f'{m.sheet.sheet_no} ({m.sheet.length_mm:g} x {m.sheet.width_mm:g}) x {m.quantity}'
                     for m in u.work.movements.all() if m.kind == 'offcut' and m.sheet.parent_id == u.sheet_id],
@@ -148,6 +149,51 @@ def designs():
 def design_label(job):
     return ' · '.join(x for x in (job.project_number or job.job_number or job.design_job_number,
                                   job.product_name, job.customer_name) if x)
+
+
+def same_party(a, b):
+    return ' '.join((a or '').lower().split()) == ' '.join((b or '').lower().split())
+
+
+def same_kind(a, b):
+    """Same material and thickness ("SS 304" and "ss304" are the same)."""
+    return (''.join((a.material or '').lower().split()) == ''.join((b.material or '').lower().split())
+            and abs((a.thickness_mm or 0) - (b.thickness_mm or 0)) < 1e-6)
+
+
+def check_sheet_for(work, sheet):
+    """
+    Customer material is used only for that customer's works; and while the customer's own sheets of the same
+    material and thickness are in the store, company stock of that sheet is not used for them.
+    """
+    if sheet.customer_name:
+        if not same_party(sheet.customer_name, work.customer_name):
+            raise Refused(f'{sheet.sheet_no} is material of {sheet.customer_name}. It can be used only for '
+                          f'{sheet.customer_name}\'s work.')
+        return
+    if not work.customer_name:
+        return
+    own = [x for x in NestingSheet.objects.filter(quantity__gt=0).exclude(customer_name='')
+           if same_party(x.customer_name, work.customer_name) and same_kind(x, sheet)]
+    if own:
+        raise Refused(f'{work.customer_name} gave their own {sheet.material} {sheet.thickness_mm:g} mm material: use '
+                      f'{", ".join(x.sheet_no for x in own[:5])} first. Company stock is used once it is finished.')
+
+
+def take_sheet(work, sheet, qty, who):
+    """Take sheets out of the store for a work."""
+    check_sheet_for(work, sheet)
+    if qty > sheet.quantity:
+        raise Refused(f'Only {sheet.quantity} sheet(s) of {sheet.sheet_no} are in the store.')
+    sheet.quantity -= qty
+    sheet.save(update_fields=['quantity'])
+    SheetUse.objects.create(work=work, sheet=sheet, quantity=qty, by=who)
+    StockMovement.objects.create(sheet=sheet, work=work, kind='take', quantity=-qty, by=who,
+                                 remarks=f'Customer material ({sheet.customer_name})' if sheet.customer_name else '')
+
+
+def may_change(user, work):
+    return str(user.id) == work.requested_by_id or can_approve(user)
 
 
 class Base(APIView):
@@ -225,12 +271,85 @@ class Works(Base):
             project, project_id, customer = design_label(job)[:255], job.project_id, job.customer_name[:200]
         if kind == 'external' and not customer:
             raise Refused('Enter the customer name.')
-        work = NestingWork.objects.create(
-            project_type=kind, project_id=project_id, design_job_id=design_id, design_part=part, project_name=project,
-            customer_name=customer, task_name=task, quantity=whole(d, 'Quantity', 'quantity', minimum=1),
-            material_note=text(d, 'material_note', 'materialNote'), required_date=day(d, 'required_date', 'requiredDate'),
-            remarks=text(d, 'remarks', limit=2000), requested_by=name_of(request.user), requested_by_id=str(request.user.id))
-        return Response(work_row(work), status=201)
+        quantity = whole(d, 'Quantity', 'quantity', minimum=1)
+        sheet_id = pick(d, 'sheet_id', 'sheetId')
+        with transaction.atomic():
+            work = NestingWork.objects.create(
+                project_type=kind, project_id=project_id, design_job_id=design_id, design_part=part, project_name=project,
+                customer_name=customer, task_name=task, quantity=quantity,
+                material_note=text(d, 'material_note', 'materialNote'), required_date=day(d, 'required_date', 'requiredDate'),
+                remarks=text(d, 'remarks', limit=2000), requested_by=name_of(request.user), requested_by_id=str(request.user.id))
+            if sheet_id:                                   # the plate chosen on the form: taken now, sent for approval
+                sheet = NestingSheet.objects.select_for_update().filter(pk=sheet_id).first()
+                if not sheet:
+                    raise Refused('Select a sheet from the store.')
+                who = name_of(request.user)
+                take_sheet(work, sheet, whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1)
+                           if pick(d, 'sheets', 'sheet_quantity', 'sheetQuantity') is not None else 1, who)
+                work.status = NestingWork.REQUESTED
+                work.save(update_fields=['status'])
+                notify('projects', 'Plate cutting needs your approval',
+                       f'{who}: {work.number} {work.task_name} x {work.quantity} on {sheet.sheet_no} '
+                       f'({work.project_name or work.customer_name}).', '/nesting/cutting?tab=works', 'approval_request', 'high')
+        return Response(work_row(works().get(pk=work.pk)), status=201)
+
+
+class WorkDetail(Base):
+    """Change or delete a cutting work (by the person who asked for it, or the approver)."""
+
+    @transaction.atomic
+    def patch(self, request, pk):
+        work = NestingWork.objects.select_for_update().filter(pk=pk).first()
+        if not work:
+            raise Refused('This work does not exist.', 404)
+        if not may_change(request.user, work):
+            raise Refused('Only the person who asked for it or the approver can change this work.', 403)
+        if work.status in (NestingWork.DONE, NestingWork.CANCELLED):
+            raise Refused('A finished or cancelled work cannot be changed.')
+        d = request.data
+        has = lambda *keys: any(k in d for k in keys)
+        plates_out = any(u.quantity > u.returned_qty for u in work.uses.all())
+        if has('task_name', 'taskName') and not work.design_part_id:
+            work.task_name = text(d, 'task_name', 'taskName')
+            if not work.task_name:
+                raise Refused('Enter what has to be cut.')
+        if has('quantity'):
+            qty = whole(d, 'Quantity', 'quantity', minimum=1)
+            if qty < work.done_qty:
+                raise Refused(f'{work.done_qty} are already cut; the quantity cannot be less.')
+            work.quantity = qty
+        if has('material_note', 'materialNote'):
+            work.material_note = text(d, 'material_note', 'materialNote')
+        if has('required_date', 'requiredDate'):
+            work.required_date = day(d, 'required_date', 'requiredDate')
+        if has('remarks'):
+            work.remarks = text(d, 'remarks', limit=2000)
+        if work.project_type == 'external':
+            if has('project_name', 'projectName'):
+                work.project_name = text(d, 'project_name', 'projectName')
+            if has('customer_name', 'customerName'):
+                customer = text(d, 'customer_name', 'customerName', limit=200)
+                if not customer:
+                    raise Refused('Enter the customer name.')
+                if not same_party(customer, work.customer_name) and plates_out:
+                    raise Refused('Put the plates back in the store before changing the customer.')
+                work.customer_name = customer
+        work.save()
+        return Response(work_row(works().get(pk=work.pk)))
+
+    @transaction.atomic
+    def delete(self, request, pk):
+        work = NestingWork.objects.select_for_update().filter(pk=pk).first()
+        if not work:
+            raise Refused('This work does not exist.', 404)
+        if not may_change(request.user, work):
+            raise Refused('Only the person who asked for it or the approver can delete this work.', 403)
+        if work.done_qty or work.status in (NestingWork.DONE, NestingWork.CUTTING):
+            raise Refused('Cutting of this work has started; it cannot be deleted.')
+        if any(u.quantity > u.returned_qty for u in work.uses.all()):
+            raise Refused('Put the plates back in the store first.')
+        work.delete()
+        return Response(status=204)
 
 
 class WorkAction(Base):
@@ -298,13 +417,7 @@ class WorkAction(Base):
                 sheet = NestingSheet.objects.select_for_update().filter(pk=pick(d, 'sheet_id', 'sheetId')).first()
                 if not sheet:
                     raise Refused('Select a sheet from the store.')
-                qty = whole(d, 'Number of sheets', 'quantity', minimum=1)
-                if qty > sheet.quantity:
-                    raise Refused(f'Only {sheet.quantity} sheet(s) of {sheet.sheet_no} are in the store.')
-                sheet.quantity -= qty
-                sheet.save(update_fields=['quantity'])
-                SheetUse.objects.create(work=work, sheet=sheet, quantity=qty, by=who)
-                StockMovement.objects.create(sheet=sheet, work=work, kind='take', quantity=-qty, by=who)
+                take_sheet(work, sheet, whole(d, 'Number of sheets', 'quantity', minimum=1), who)
                 work.status = NestingWork.PLANNING
             else:
                 qty = whole(d, 'Cut quantity', 'quantity', minimum=1)
@@ -374,7 +487,8 @@ def put_back(use, full, pieces, who):
     for length, width, qty in pieces:
         offcut = NestingSheet.objects.create(
             material=sheet.material, grade=sheet.grade, thickness_mm=sheet.thickness_mm, length_mm=length,
-            width_mm=width, quantity=qty, is_offcut=True, parent=sheet, location=sheet.location, created_by=who)
+            width_mm=width, quantity=qty, is_offcut=True, parent=sheet, location=sheet.location, created_by=who,
+            customer_name=sheet.customer_name, project_id=sheet.project_id)
         StockMovement.objects.create(sheet=offcut, work=use.work, kind='offcut', quantity=qty, by=who,
                                      remarks=f'Left over from {sheet.sheet_no}')
 
@@ -402,6 +516,17 @@ class UseReturn(Base):
         return Response(work_row(works().get(pk=use.work_id)))
 
 
+def owner_of(d):
+    """Blank for company stock, else the customer who brought the material."""
+    owner = text(d, 'owner', limit=20).lower()
+    customer = text(d, 'customer_name', 'customerName', limit=200)
+    if owner == 'company':
+        return ''
+    if owner == 'customer' and not customer:
+        raise Refused('Enter the customer whose material this is.')
+    return customer
+
+
 class Sheets(Base):
     def get(self, request):
         sheets = NestingSheet.objects.select_related('parent')
@@ -426,12 +551,15 @@ class Sheets(Base):
         length, width = size(d, 'Length', 'length_mm', 'lengthMm'), size(d, 'Width', 'width_mm', 'widthMm')
         if reusable and not (length and width):
             raise Refused('Enter the length and width of the reusable piece.')
+        customer = owner_of(d)
         sheet = NestingSheet.objects.create(
             material=material, grade=text(d, 'grade', limit=60), thickness_mm=thickness, length_mm=length, width_mm=width,
             quantity=qty, is_offcut=reusable, location=text(d, 'location', limit=100), remarks=text(d, 'remarks'),
+            customer_name=customer, project_id=text(d, 'project_id', 'projectId', limit=64) if customer else '',
             created_by=who)
         StockMovement.objects.create(sheet=sheet, kind='offcut' if reusable else 'add', quantity=qty, by=who,
-                                     remarks=sheet.remarks)
+                                     remarks=' · '.join(x for x in (f'Customer material ({customer})' if customer else '',
+                                                                    sheet.remarks) if x)[:255])
         return Response(sheet_row(sheet), status=201)
 
 
@@ -460,7 +588,8 @@ class SheetDetail(Base):
     """Change everything about a lot in the store: sheet no., material, grade, thickness, size, stock and location."""
 
     FIELDS = [('sheet_no', 'Sheet no.'), ('material', 'Material'), ('grade', 'Grade'), ('thickness_mm', 'Thickness'),
-              ('length_mm', 'Length'), ('width_mm', 'Width'), ('location', 'Location'), ('remarks', 'Remarks')]
+              ('length_mm', 'Length'), ('width_mm', 'Width'), ('location', 'Location'), ('remarks', 'Remarks'),
+              ('customer_name', 'Customer material of'), ('project_id', 'Project')]
 
     @transaction.atomic
     def patch(self, request, pk):
@@ -495,6 +624,12 @@ class SheetDetail(Base):
             new['location'] = text(d, 'location', limit=100)
         if has('remarks'):
             new['remarks'] = text(d, 'remarks')
+        if has('owner', 'customer_name', 'customerName'):
+            new['customer_name'] = owner_of(d)
+            if not new['customer_name']:
+                new['project_id'] = ''
+        if has('project_id', 'projectId') and new.get('customer_name', sheet.customer_name):
+            new['project_id'] = text(d, 'project_id', 'projectId', limit=64)
         if sheet.is_offcut and not (new.get('length_mm', sheet.length_mm) and new.get('width_mm', sheet.width_mm)):
             raise Refused('Enter the length and width of the reusable piece.')
 
@@ -577,7 +712,7 @@ def part_row(p, job=None, user=None):
         'status': status, 'cut_qty': cut, 'cut_at': done_at if status == 'cut' else None, 'open_work': current,
         'works': [{'id': w.id, 'number': w.number, 'status': w.status, 'quantity': w.quantity, 'done_qty': w.done_qty}
                   for w in part_works if w.status != NestingWork.CANCELLED],
-        'project_number': (job.project_number or job.job_number) if job else '',
+        'project_number': (job.project_number or job.job_number) if job else '', 'project_id': job.project_id if job else '',
         'design_job_number': job.design_job_number if job else '', 'product_name': job.product_name if job else '',
         'customer_name': job.customer_name if job else '', 'label': design_label(job) if job else '',
     }
@@ -733,8 +868,6 @@ class PartStart(Base):
         if not sheet:
             raise Refused('Select the sheet from the Sheet Store.')
         sheets = whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1)
-        if sheets > sheet.quantity:
-            raise Refused(f'Only {sheet.quantity} sheet(s) of {sheet.sheet_no} are in the store.')
         qty = whole(d, 'Quantity to cut', 'quantity', minimum=1) if pick(d, 'quantity') is not None else part.quantity - cut
         work = open_work(part_works)  # a rejected work is sent again with the new sheet
         if not work:
@@ -744,10 +877,7 @@ class PartStart(Base):
                 task_name=f'{part.part_no} {part.part_name}'[:255], quantity=qty,
                 material_note=', '.join(x for x in (part.material, f'{part.thickness_mm:g} mm' if part.thickness_mm else '') if x),
                 remarks=text(d, 'remarks', limit=2000), requested_by=who, requested_by_id=str(request.user.id))
-        sheet.quantity -= sheets
-        sheet.save(update_fields=['quantity'])
-        SheetUse.objects.create(work=work, sheet=sheet, quantity=sheets, by=who)
-        StockMovement.objects.create(sheet=sheet, work=work, kind='take', quantity=-sheets, by=who)
+        take_sheet(work, sheet, sheets, who)
         work.status, work.reject_reason, work.decided_by, work.decided_at = NestingWork.REQUESTED, '', '', None
         work.requested_by, work.requested_by_id = who, str(request.user.id)
         work.save()

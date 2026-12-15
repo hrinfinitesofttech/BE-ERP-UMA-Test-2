@@ -32,6 +32,10 @@ class NestingSheet(models.Model):
     parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='offcuts')
     location = models.CharField(max_length=100, blank=True, default='')
     remarks = models.CharField(max_length=255, blank=True, default='')
+    # material the customer brought for their own job: blank = company stock. It is used only for that
+    # customer's works, and before company stock of the same material and thickness.
+    customer_name = models.CharField(max_length=200, blank=True, default='')
+    project_id = models.CharField(max_length=64, blank=True, default='')
     created_by = models.CharField(max_length=150, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
 
