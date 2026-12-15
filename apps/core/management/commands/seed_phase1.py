@@ -44,7 +44,7 @@ class Command(BaseCommand):
             {'id': 'num-4', 'module': 'CRM', 'doc_type': 'quotation', 'prefix': 'QT-2026-', 'current_number': 132, 'digit_count': 4, 'sample_preview': 'QT-2026-0133'},
             {'id': 'num-5', 'module': 'CRM', 'doc_type': 'customer_po', 'prefix': 'CPO-2026-', 'current_number': 46, 'digit_count': 4, 'sample_preview': 'CPO-2026-0047'},
             {'id': 'num-6', 'module': 'CRM', 'doc_type': 'sales_order', 'prefix': 'SO-2026-', 'current_number': 49, 'digit_count': 4, 'sample_preview': 'SO-2026-0050'},
-            {'id': 'num-7', 'module': 'Project', 'doc_type': 'project', 'prefix': 'PRJ-2026-', 'current_number': 49, 'digit_count': 4, 'sample_preview': 'PRJ-2026-0050'},
+            {'id': 'num-7', 'module': 'Project', 'doc_type': 'project', 'prefix': 'UTF-{YY}-', 'current_number': 0, 'digit_count': 3, 'sample_preview': ''},
             {'id': 'num-8', 'module': 'Project', 'doc_type': 'job', 'prefix': 'JOB-2026-', 'current_number': 49, 'digit_count': 4, 'sample_preview': 'JOB-2026-0050'},
             {'id': 'num-9', 'module': 'CRM', 'doc_type': 'visit', 'prefix': 'VST-2026-', 'current_number': 38, 'digit_count': 4, 'sample_preview': 'VST-2026-0039'},
         ]

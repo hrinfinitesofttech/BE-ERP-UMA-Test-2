@@ -92,6 +92,18 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     serializer_class = ProjectJobMasterSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    @action(detail=True, methods=['get'], url_path='profile')
+    def profile(self, request, pk=None):
+        """Everything about one project (sales, planning, design, cutting, purchase, store, production, dispatch,
+        payments, documents still to make, work per department, history). Amounts only for who may see them."""
+        from urllib.parse import unquote
+        from .profile import build_profile
+        ref = unquote(str(pk))
+        prj = ProjectJobMaster.objects.filter(models.Q(id=ref) | models.Q(project_number=ref) | models.Q(job_number=ref)).first()
+        if not prj:
+            return Response({'detail': f'Project {ref} not found.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(build_profile(prj, sees_project_amounts(request)))
+
     def create(self, request, *args, **kwargs):
         data = request.data.copy()
         p_code = data.get('project_number') or data.get('projectNumber') or data.get('id')
@@ -148,11 +160,13 @@ class ProjectJobMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 while ProjectJobMaster.all_objects.filter(id=p_code).exists():
                     p_code = num_setting.generate_next_number(increment=True)
             else:
-                next_num = ProjectJobMaster.all_objects.count() + 1
-                p_code = f"PRJ-2026-{next_num:04d}"
+                # UTF-<year>-<3 digits>, counted within this year's numbers
+                prefix = f"UTF-{datetime.now().year % 100:02d}-"
+                next_num = ProjectJobMaster.all_objects.filter(id__startswith=prefix).count() + 1
+                p_code = f"{prefix}{next_num:03d}"
                 while ProjectJobMaster.all_objects.filter(id=p_code).exists():
                     next_num += 1
-                    p_code = f"PRJ-2026-{next_num:04d}"
+                    p_code = f"{prefix}{next_num:03d}"
 
         if not j_code:
             j_code = p_code.replace('PRJ-', 'JOB-') if 'PRJ-' in p_code else f"JOB-{p_code}"

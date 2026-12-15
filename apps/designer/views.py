@@ -50,10 +50,10 @@ PLACEHOLDER_PROJECT = 'PRJ-2026-0001'
 def project_ref_for_job(job_number, remarks=''):
     """The project a design job belongs to, read from its number (DES-PRJ-2026-0803-1) or its note
     ("From Project Planning (PRJ-2026-0803)"). Empty when neither says."""
-    m = re.match(r'^DES-(PRJ-\d{4}-\d+)-\d+$', str(job_number or ''))
+    m = re.match(r'^DES-((?:PRJ|UTF)-\d{2,4}-\d+)-\d+$', str(job_number or ''))
     if m:
         return m.group(1)
-    m = re.search(r'\((PRJ-\d{4}-\d+)\)', str(remarks or ''))
+    m = re.search(r'\(((?:PRJ|UTF)-\d{2,4}-\d+)\)', str(remarks or ''))
     return m.group(1) if m else ''
 
 

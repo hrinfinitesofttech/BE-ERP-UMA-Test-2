@@ -1,5 +1,6 @@
 from apps.core.softdelete import SoftDeleteModel
 from django.db import models
+from datetime import date
 import uuid
 
 
@@ -47,10 +48,20 @@ class NumberingSetting(models.Model):
     def __str__(self):
         return f"{self.doc_type} ({self.prefix})"
 
+    def resolved_prefix(self, today=None):
+        """The prefix with the year filled in: {YY} becomes 26 and {YYYY} becomes 2026 (UTF-{YY}- gives UTF-26-)."""
+        d = today or date.today()
+        return (self.prefix or '').replace('{YYYY}', str(d.year)).replace('{YY}', f'{d.year % 100:02d}')
+
     def generate_next_number(self, increment=True):
-        next_num = self.current_number + (1 if increment else 0)
+        prefix = self.resolved_prefix()
+        current = self.current_number
+        # a prefix with the year in it starts again at 1 in a new year
+        if '{YY' in (self.prefix or '') and self.sample_preview and not self.sample_preview.startswith(prefix):
+            current = 0
+        next_num = current + (1 if increment else 0)
         formatted_num = str(next_num).zfill(self.digit_count)
-        result = f"{self.prefix}{formatted_num}{self.suffix}"
+        result = f"{prefix}{formatted_num}{self.suffix}"
         if increment:
             self.current_number = next_num
             self.sample_preview = result
