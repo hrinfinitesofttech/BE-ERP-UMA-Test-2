@@ -121,11 +121,11 @@ def build_profile(prj, amounts):
     # ---------- DESIGN ----------
     djobs = list(DesignJob.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | (Q(job_number=job) if job else Q(pk__in=[]))))
     djob_ids = [d.id for d in djobs]
-    parts = list(DesignPart.objects.filter(design_job_id__in=djob_ids).prefetch_related('works'))
+    parts = list(DesignPart.objects.filter(design_job_id__in=djob_ids).prefetch_related('lines__work'))
     part_rows = {'total': len(parts), 'drawingUploaded': 0, 'designPending': 0, 'cut': 0, 'cutting': 0}
     for p in parts:
-        live = [w for w in p.works.all() if w.status != NestingWork.CANCELLED]
-        cut = sum(w.done_qty for w in live)
+        live = [l for l in p.lines.all() if l.work.status != NestingWork.CANCELLED]
+        cut = sum(l.done_qty for l in live)
         if p.file_url:
             part_rows['drawingUploaded'] += 1
         else:

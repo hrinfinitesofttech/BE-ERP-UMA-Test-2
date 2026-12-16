@@ -40,7 +40,7 @@ class DesignPartFlowTests(TestCase):
                              ('done', {'quantity': 3})):
             res = self.api.post(f"/api/nesting/works/{work['id']}/{action}/", body, format='json')
             self.assertEqual(res.status_code, 200, (action, res.content))
-        self.assertEqual((self.part(side['id'])['status'], self.part(side['id'])['cutQty']), ('cutting', 3))  # work still open
+        self.assertEqual((self.part(side['id'])['status'], self.part(side['id'])['cutQty']), ('approved', 3))  # work still open
         self.api.post(f"/api/nesting/works/{work['id']}/done/", {'quantity': 1}, format='json')
         self.assertEqual(self.part(side['id'])['status'], 'cut')
         self.assertEqual(self.part(base['id'])['status'], 'ready')
@@ -115,14 +115,19 @@ class PartStartTests(TestCase):
 
         self.boss_api.post(f'/api/nesting/works/{work}/reject/', {'reason': 'use 6 mm'}, format='json')
         self.assertEqual(self.status()['status'], 'rejected')
-        self.assertEqual(self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 1}, format='json').json()['openWork']['id'], work)
+        self.assertEqual(self.status()['rejectReason'], 'use 6 mm')
+        self.assertEqual(self.worker_api.get('/api/nesting/sheets/').json()['items'][0]['quantity'], 3)   # plate back
+        # chosen again: a new request
+        again = self.worker_api.post(url, {'sheetId': self.sheet['id'], 'sheets': 1}, format='json').json()['openWork']['id']
+        self.assertNotEqual(again, work)
+        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/submit/', {}, format='json').status_code, 400)
 
-        self.assertEqual(self.boss_api.post(f'/api/nesting/works/{work}/accept/', {}, format='json').status_code, 200)
-        self.assertEqual(self.status()['status'], 'cutting')
-        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/done/', {'quantity': 6}, format='json').status_code, 200)
+        self.assertEqual(self.boss_api.post(f'/api/nesting/works/{again}/accept/', {}, format='json').status_code, 200)
+        self.assertEqual(self.status()['status'], 'approved')
+        self.assertEqual(self.worker_api.post(f'/api/nesting/works/{again}/done/', {'quantity': 6}, format='json').status_code, 200)
         self.assertEqual(self.status()['status'], 'cut')
         stock = self.worker_api.get('/api/nesting/sheets/').json()['items'][0]['quantity']
-        self.assertEqual(stock, 1)   # two sheets taken, one each time it was sent
+        self.assertEqual(stock, 2)   # the rejected request's plate went back; one taken for the approved one
 
 
 class ReusableStockTests(TestCase):

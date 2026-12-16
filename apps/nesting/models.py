@@ -7,6 +7,8 @@ Nesting & Plate Cutting.
     NestingSheet  the Nesting sheet store: one row per lot of identical sheets (or left-over pieces)
     SheetUse      sheets taken from the store for a work, and what came back
     StockMovement every change of store stock (the store history)
+    WorkPart      the design parts cut in one work (one plate can carry many parts), with how many of each are cut
+    CuttingRun    one plate on the machine: Start cutting -> End cutting (the cutting time)
 """
 from django.db import models
 from django.utils import timezone
@@ -100,6 +102,37 @@ class SheetUse(models.Model):
 
     class Meta:
         ordering = ['at', 'id']
+
+
+class WorkPart(models.Model):
+    """One design part in a cutting work: many parts are nested on one plate and approved together."""
+    work = models.ForeignKey(NestingWork, on_delete=models.CASCADE, related_name='lines')
+    part = models.ForeignKey('DesignPart', on_delete=models.CASCADE, related_name='lines')
+    quantity = models.IntegerField()                   # pieces of this part to cut in this work
+    done_qty = models.IntegerField(default=0)
+
+    class Meta:
+        ordering = ['id']
+        constraints = [models.UniqueConstraint(fields=['work', 'part'], name='one_line_per_part_in_work')]
+
+
+class CuttingRun(models.Model):
+    """A plate on the machine: the time from "Start cutting" to "End cutting"."""
+    work = models.ForeignKey(NestingWork, on_delete=models.CASCADE, related_name='runs')
+    plate = models.CharField(max_length=255, blank=True, default='')    # the sheet(s) out for the work at the start
+    started_at = models.DateTimeField()
+    started_by = models.CharField(max_length=150, blank=True, default='')
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_by = models.CharField(max_length=150, blank=True, default='')
+    cut_qty = models.IntegerField(default=0)                            # pieces entered at the end
+
+    class Meta:
+        ordering = ['started_at', 'id']
+
+    @property
+    def seconds(self):
+        from django.utils import timezone
+        return int(((self.ended_at or timezone.now()) - self.started_at).total_seconds())
 
 
 class StockMovement(models.Model):
