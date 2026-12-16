@@ -85,8 +85,9 @@ class ItemFormApiTests(APITestCase):
         res = self.client.post('/api/items/', body, format='json')
         self.assertEqual(res.status_code, 201, res.content)
         self.assertEqual(res.json()['itemCode'], 'MS-PLT-001')
-        again = self.client.post('/api/items/', {**body, 'openingStock': 0, 'lengthMm': ''}, format='json')
-        self.assertEqual(again.json()['itemCode'], 'MS-PLT-002')
+        again = self.client.post('/api/items/', {**body, 'itemName': 'MS Plate 5mm 2000x1250', 'openingStock': 0,
+                                                 'lengthMm': '', 'itemCode': 'MS-PLT-001'}, format='json')
+        self.assertEqual(again.json()['itemCode'], 'MS-PLT-002')        # a typed code already used is not kept
         it = ItemMaster.objects.get(item_code='MS-PLT-001')
         self.assertEqual((it.thickness_mm, it.alt_unit, it.storage_location, it.maximum_stock), (5, 'NOS', 'Rack A-01', 900))
         self.assertEqual(StockBalance.objects.get(item_code='MS-PLT-001').location, 'Rack A-01')
@@ -105,17 +106,67 @@ class ItemFormApiTests(APITestCase):
         self.assertEqual(bad.status_code, 400)
 
     def test_sub_category_add_rename_and_delete(self):
-        res = self.client.post('/api/item-categories/', {'code': 'MS-CHQ', 'name': 'MS Chequered Plate', 'parentId': 'CAT-RM',
+        res = self.client.post('/api/item-categories/', {'code': 'TYPED', 'name': 'MS Chequered Plate', 'parentId': 'CAT-RM',
                                                          'options': '5mm\n6mm', 'sortOrder': 111}, format='json')
         self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual((res.json()['code'], res.json()['id']), ('MS-CP', 'CAT-MS-CP'))        # made, not typed
+        pk = res.json()['id']
         item('X1', 'MS Chequered Plate 5mm', category='Raw Material', sub_category='MS Chequered Plate')
-        ren = self.client.patch('/api/item-categories/MS-CHQ/', {'name': 'MS Chequer Plate'}, format='json')
+        ren = self.client.patch(f'/api/item-categories/{pk}/', {'name': 'MS Chequer Plate', 'code': 'NEW'}, format='json')
         self.assertEqual(ren.status_code, 200, ren.content)
+        self.assertEqual(ren.json()['code'], 'MS-CP')                                             # code stays
         self.assertEqual(ItemMaster.objects.get(pk='X1').sub_category, 'MS Chequer Plate')
-        self.assertEqual(self.client.delete('/api/item-categories/MS-CHQ/').status_code, 400)       # item in it
+        self.assertEqual(self.client.delete(f'/api/item-categories/{pk}/').status_code, 400)       # item in it
         self.assertEqual(self.client.delete('/api/item-categories/CAT-RM/').status_code, 400)       # has subs
         ItemMaster.objects.filter(pk='X1').update(sub_category='MS Plate')
-        self.assertEqual(self.client.delete('/api/item-categories/MS-CHQ/').status_code, 204)
+        self.assertEqual(self.client.delete(f'/api/item-categories/{pk}/').status_code, 204)
+        # made again after removal: a new code, the removed one is not given twice
+        again = self.client.post('/api/item-categories/', {'name': 'MS Chequer Plate', 'parentId': 'CAT-RM'}, format='json')
+        self.assertEqual(again.status_code, 201, again.content)
+        self.assertEqual(again.json()['code'], 'MS-CP2')
+
+    def test_category_codes_are_made_unique_and_names_are_not_repeated(self):
+        a = self.client.post('/api/item-categories/', {'name': 'Raw Material – SS', 'code': 'RAW'}, format='json')
+        self.assertEqual((a.status_code, a.json()['code']), (201, 'RMS'), a.content)
+        b = self.client.post('/api/item-categories/', {'name': 'Raw Material SS'}, format='json')
+        self.assertEqual(b.status_code, 400)                                     # the same name again
+        self.assertIn('already exists', b.json()['error'])
+        c = self.client.post('/api/item-categories/', {'name': 'Ready Made Spares'}, format='json')
+        self.assertEqual((c.status_code, c.json()['code']), (201, 'RMS2'))       # same letters, next free code
+        d = self.client.post('/api/item-categories/', {'name': 'Hardware & Fasteners'}, format='json')
+        self.assertEqual(d.status_code, 400)                                     # in the list already
+        e = self.client.post('/api/item-categories/', {'name': 'Gaskets'}, format='json')
+        self.assertEqual(e.json()['code'], 'GSK')
+        same_sub = self.client.post('/api/item-categories/', {'name': 'ms plate', 'parentId': 'CAT-RM'}, format='json')
+        self.assertEqual(same_sub.status_code, 400)
+        other_main = self.client.post('/api/item-categories/', {'name': 'MS Plate', 'parentId': e.json()['id']}, format='json')
+        self.assertEqual(other_main.status_code, 201, other_main.content)       # same name under another main is fine
+        ren = self.client.patch(f"/api/item-categories/{c.json()['id']}/", {'name': 'raw material - ss'}, format='json')
+        self.assertEqual(ren.status_code, 400)
+
+    def test_the_same_item_is_not_made_twice(self):
+        body = {'itemName': 'MS Plate 5mm 2500x1250', 'category': 'Raw Material', 'subCategory': 'MS Plate', 'uom': 'KG'}
+        first = self.client.post('/api/items/', body, format='json')
+        self.assertEqual(first.status_code, 201, first.content)
+        twin = self.client.post('/api/items/', {**body, 'itemName': 'ms plate  5MM 2500X1250'}, format='json')
+        self.assertEqual(twin.status_code, 400)
+        self.assertEqual(twin.json()['itemCode'], first.json()['itemCode'])
+        other = self.client.post('/api/items/', {**body, 'itemName': 'MS Plate 6mm 2500x1250'}, format='json')
+        self.assertEqual(other.status_code, 201)
+        self.assertNotEqual(other.json()['itemCode'], first.json()['itemCode'])
+        # editing one into the other is refused; the code cannot be changed
+        clash = self.client.patch(f"/api/items/{other.json()['id']}/", {'itemName': 'MS Plate 5mm 2500x1250'}, format='json')
+        self.assertEqual(clash.status_code, 400)
+        keep = self.client.patch(f"/api/items/{other.json()['id']}/", {'itemCode': 'XX-1', 'storageLocation': 'R2'}, format='json')
+        self.assertEqual((keep.status_code, keep.json()['itemCode']), (200, other.json()['itemCode']))
+
+    def test_item_code_follows_a_category_made_by_hand(self):
+        g = self.client.post('/api/item-categories/', {'name': 'Gaskets'}, format='json').json()
+        s = self.client.post('/api/item-categories/', {'name': 'PTFE Gasket', 'parentId': g['id']}, format='json').json()
+        self.assertEqual(s['code'], 'GSK-PG')
+        res = self.client.post('/api/items/', {'itemName': 'PTFE Gasket 2 inch', 'category': 'Gaskets',
+                                               'subCategory': 'PTFE Gasket', 'uom': 'NOS'}, format='json')
+        self.assertEqual(res.json()['itemCode'], 'GSK-PG-001')
 
     def test_categories_come_as_a_tree(self):
         res = self.client.get('/api/item-categories/')

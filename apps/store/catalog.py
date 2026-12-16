@@ -363,11 +363,93 @@ def next_code(prefix, taken):
 
 
 def prefix_for(main, sub):
-    if sub and norm(sub) in SUBS:
+    """Item code prefix: the code of the item's sub-category (or main category) as set up, else the list's."""
+    from .models import ItemCategory
+    cats = list(ItemCategory.objects.all())
+    m = next((c for c in cats if not c.parent_id and norm(c.name) == norm(main)), None) if main else None
+    if m and sub:
+        s = next((c for c in cats if c.parent_id == m.id and norm(c.name) == norm(sub)), None)
+        if s and s.code:
+            return s.code
+    if sub and norm(sub) in SUBS and (not m or norm(SUBS[norm(sub)][2]) == norm(main)):
         return SUBS[norm(sub)][0]
+    if m and m.code:
+        return m.code
     if main and norm(main) in MAINS:
         return MAINS[norm(main)][0]
     return 'ITM'
+
+
+# ------------------------------------------------------------------ category codes: made here, never typed
+GRADE_WORDS = {'ms', 'ss', 'gi', 'ci', 'al', 'ss304', 'ss304l', 'ss316', 'ss316l', 'ss310', 'ss202'}
+SKIP_WORDS = {'and', 'of', 'the', 'for', 'with'}
+
+
+def _abbr(word):
+    """Plate -> PLT, Sheet -> SHT, Pipe -> PIP: the first letter and the consonants after it, 3 letters."""
+    w = re.sub(r'[^A-Z0-9]', '', word.upper())
+    if len(w) <= 3:
+        return w
+    short = (w[0] + re.sub(r'[AEIOU]', '', w[1:]))[:3]
+    return short if len(short) == 3 else w[:3]
+
+
+def code_base(name, parent_code=''):
+    """The code a category's name gives, before it is made unique.
+    Main: one word -> HRD (Hardware), more words -> their first letters (Raw Material - SS -> RMS).
+    Sub: the grade or the main category's code, then the rest (MS Plate -> MS-PLT, Pipe Fittings under HW -> HW-PF)."""
+    words = [w for w in re.split(r'[^A-Za-z0-9]+', str(name or '')) if w and w.lower() not in SKIP_WORDS]
+    if not parent_code:
+        if not words:
+            return 'CAT'
+        return _abbr(words[0]) if len(words) == 1 else ''.join(w[0] for w in words).upper()[:4]
+    grade = next((w.upper() for w in words if w.lower() in GRADE_WORDS), '')
+    rest = [w for w in words if w.lower() not in GRADE_WORDS]
+    tail = (_abbr(rest[0]) if len(rest) == 1 else ''.join(w[0] for w in rest).upper()[:4]) if rest else 'GEN'
+    return f'{grade or parent_code}-{tail}'
+
+
+def unique_category_code(name, parent_code=''):
+    """RMS, then RMS2, RMS3...: free among every category ever made (codes and ids), so a removed one is not reused."""
+    from .models import ItemCategory
+    taken = set()
+    for code, pk in ItemCategory.all_objects.values_list('code', 'id'):
+        taken.add(str(code or '').lower())
+        taken.add(str(pk or '').lower())
+    base = code_base(name, parent_code)[:40]
+    code, n = base, 1
+    while code.lower() in taken or main_id(code).lower() in taken:
+        n += 1
+        code = f'{base}{n}'
+    return code
+
+
+def same_category(name, parent_id='', exclude_id=None):
+    """The live category with this name in the same place (main, or sub of the same main), if any."""
+    from .models import ItemCategory
+    q = ItemCategory.objects.filter(parent_id=parent_id or '')
+    if exclude_id:
+        q = q.exclude(pk=exclude_id)
+    return next((c for c in q if norm(c.name) == norm(name)), None)
+
+
+def item_key(name):
+    """Two item names are the same item when they match without case, spaces and punctuation."""
+    return norm(name)
+
+
+def same_item(name, category, sub_category='', exclude_pk=None):
+    """The live item with this full name in the same category / sub-category, if any."""
+    from .models import ItemMaster
+    q = ItemMaster.objects.exclude(status='Inactive')
+    if exclude_pk:
+        q = q.exclude(pk=exclude_pk)
+    key = item_key(name)
+    for it in q.only('pk', 'item_code', 'item_name', 'category', 'sub_category'):
+        if item_key(it.item_name) == key and norm(it.category) == norm(category) \
+                and norm(it.sub_category) == norm(sub_category):
+            return it
+    return None
 
 
 def item_code_for(main, sub):

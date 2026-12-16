@@ -105,19 +105,57 @@ class ItemCategoryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
+        """The code is always made here (RMS, MS-PLT...), unique among every category ever made; a name already
+        used in the same place (main, or sub of the same main) is refused."""
+        from .catalog import main_id, same_category, unique_category_code
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        if not data.get('id'):
-            data['id'] = data.get('code') or data.get('categoryCode') or f"CAT-{ItemCategory.all_objects.count() + 1:03d}"
-        if 'code' not in data:
-            data['code'] = data.get('categoryCode') or data.get('id')
-        if 'name' not in data:
-            data['name'] = data.get('categoryName') or data.get('name') or 'General Category'
-        if 'description' not in data:
-            data['description'] = data.get('desc') or ''
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
+        name = str(data.get('name') or data.get('categoryName') or '').strip()
+        if not name:
+            return Response({'error': 'Write the category name.'}, status=status.HTTP_400_BAD_REQUEST)
+        parent_id = str(data.get('parent_id') or data.get('parentId') or '').strip()
+        parent = None
+        if parent_id:
+            parent = ItemCategory.objects.filter(pk=parent_id).first()
+            if not parent:
+                return Response({'error': 'The main category of this sub category is not found.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+        dup = same_category(name, parent_id)
+        if dup:
+            where = f' in {parent.name}' if parent else ''
+            return Response({'error': f'"{dup.name}"{where} already exists (code {dup.code}).'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            code = unique_category_code(name, parent.code if parent else '')
+            for k in ('categoryCode', 'categoryName', 'parentId'):
+                data.pop(k, None)
+            data.update({'name': name, 'code': code, 'id': main_id(code), 'parent_id': parent_id})
+            if 'description' not in data:
+                data['description'] = data.get('desc') or ''
+            serializer = self.get_serializer(data=data)
+            serializer.is_valid(raise_exception=True)
+            self.perform_create(serializer)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        """The code and the place stay as made; a new name may not be one already used in the same place."""
+        from .catalog import same_category
+        inst = self.get_object()
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        for k in ('code', 'categoryCode', 'id', 'parent_id', 'parentId'):
+            data.pop(k, None)
+        name = str(data.get('name') or '').strip()
+        if 'name' in data:
+            if not name:
+                return Response({'error': 'Write the category name.'}, status=status.HTTP_400_BAD_REQUEST)
+            dup = same_category(name, inst.parent_id, exclude_id=inst.pk)
+            if dup:
+                return Response({'error': f'"{dup.name}" already exists (code {dup.code}).'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            data['name'] = name
+        serializer = self.get_serializer(inst, data=data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(serializer.data)
 
     def perform_update(self, serializer):
         """A renamed category is renamed on its items too (items keep the category by name)."""
@@ -175,11 +213,22 @@ class ItemMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        if not str(data.get('item_code') or data.get('itemCode') or '').strip():
-            # no code typed: the next free one of its sub-category (MS-PLT-001), else of its main category
-            from .catalog import item_code_for
-            data['item_code'] = item_code_for(data.get('category') or data.get('categoryName') or '',
-                                              data.get('sub_category') or data.get('subCategory') or '')
+        from .catalog import item_code_for, same_item
+        main = str(data.get('category') or data.get('categoryName') or '').strip()
+        sub = str(data.get('sub_category') or data.get('subCategory') or '').strip()
+        name = str(data.get('item_name') or data.get('itemName') or '').strip()
+        if name:
+            dup = same_item(name, main, sub)
+            if dup:
+                return Response({'error': f'"{dup.item_name}" already exists as {dup.item_code}. '
+                                          f'Use that item, or add Stock In to it.', 'itemCode': dup.item_code},
+                                status=status.HTTP_400_BAD_REQUEST)
+        typed = str(data.get('item_code') or data.get('itemCode') or '').strip()
+        if not typed or ItemMaster.all_objects.filter(item_code__iexact=typed).exists() \
+                or ItemMaster.all_objects.filter(pk=typed).exists():
+            # the code is made here: the next free one of its sub-category (MS-PLT-001), else of its main category;
+            # a code already used (even by a removed item) is never given again
+            data['item_code'] = item_code_for(main, sub)
             data.pop('itemCode', None)
             data['id'] = data['item_code']                # a number the browser made up is not kept
         if not data.get('id'):
@@ -228,6 +277,25 @@ class ItemMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if item.storage_location:
                 StockBalance.objects.filter(item_code=item.item_code).update(location=item.storage_location[:100])
         return Response(self.get_serializer(item).data, status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        """The item code stays as made; the changed item may not become one that already exists."""
+        from .catalog import same_item
+        inst = self.get_object()
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        for k in ('item_code', 'itemCode', 'id'):
+            data.pop(k, None)
+        name = str(data.get('item_name') or data.get('itemName') or inst.item_name).strip()
+        main = str(data.get('category') or data.get('categoryName') or inst.category).strip()
+        sub = data.get('sub_category', data.get('subCategory', inst.sub_category))
+        dup = same_item(name, main, str(sub or '').strip(), exclude_pk=inst.pk)
+        if dup:
+            return Response({'error': f'"{dup.item_name}" already exists as {dup.item_code}.', 'itemCode': dup.item_code},
+                            status=status.HTTP_400_BAD_REQUEST)
+        serializer = self.get_serializer(inst, data=data, partial=True)  # the code is never sent back
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(serializer.data)
 
     @action(detail=True, methods=['post'], url_path='stock-in')
     def stock_in(self, request, pk=None):
