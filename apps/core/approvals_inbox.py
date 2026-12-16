@@ -21,10 +21,11 @@ def model(label):
     return django_apps.get_model(label)
 
 
-def item(kind, label, obj, ref, title, detail, by, at, approve, reject):
+def item(kind, label, obj, ref, title, detail, by, at, approve, reject, open_url=''):
+    # open_url: a request that must be looked at on its own page first (no quick Accept: approve is empty)
     return {'key': f'{kind}-{obj.pk}', 'type': kind, 'label': label, 'ref': str(ref or ''), 'title': str(title or ''),
             'detail': str(detail or ''), 'requested_by': str(by or ''), 'date': str(at or '')[:10],
-            'approve': approve, 'reject': reject}
+            'approve': approve, 'reject': reject, 'open_url': open_url}
 
 
 def mine(user, requester, default):
@@ -92,9 +93,12 @@ def nesting(user):
             continue
         plates = ', '.join(f'{u.sheet.sheet_no} {u.sheet.material} {u.sheet.thickness_mm:g}mm × {u.quantity - u.returned_qty}'
                            for u in w.uses.select_related('sheet') if u.quantity > u.returned_qty)
+        # a plate of design parts is approved only after its drawings and images are checked on the Cutting Work page
+        parts = w.lines.exists()
         yield item('nesting', 'Nesting Cutting', w, w.number, f'{w.task_name} × {w.quantity}',
                    ' · '.join(x for x in (w.project_name or w.customer_name, plates and f'Plate: {plates}') if x), w.requested_by, w.requested_at,
-                   f'/nesting/works/{w.pk}/accept/', f'/nesting/works/{w.pk}/reject/')
+                   '' if parts else f'/nesting/works/{w.pk}/accept/', f'/nesting/works/{w.pk}/reject/',
+                   f'/nesting/cutting?check={w.pk}' if parts else '')
 
 
 def quotations(user):

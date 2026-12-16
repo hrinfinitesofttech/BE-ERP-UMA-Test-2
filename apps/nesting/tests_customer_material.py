@@ -94,7 +94,7 @@ class CustomerMaterialTests(TestCase):
         own = self.sheet(owner='customer', customerName='Shital Industry')
         work = self.external(sheetId=own['id']).json()
         boss = self.client_for(self.boss)
-        boss.post(f"/api/nesting/works/{work['id']}/accept/", {}, format='json')
+        boss.post(f"/api/nesting/works/{work['id']}/accept/", {'checked': True}, format='json')
         res = self.api.post(f"/api/nesting/works/{work['id']}/done/",
                             {'quantity': 5, 'offcuts': [{'lengthMm': 500, 'widthMm': 400, 'quantity': 1}]}, format='json')
         self.assertEqual(res.status_code, 200, res.content)

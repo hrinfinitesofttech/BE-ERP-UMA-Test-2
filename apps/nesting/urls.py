@@ -7,6 +7,8 @@ urlpatterns = [
     path('parts/', views.Parts.as_view()),
     path('parts/<int:pk>/', views.PartDetail.as_view()),
     path('parts/<int:pk>/start/', views.PartStart.as_view()),
+    path('parts/<int:pk>/images/', views.PartImages.as_view()),
+    path('part-images/<int:pk>/', views.PartImageDetail.as_view()),
     path('works/', views.Works.as_view()),
     path('works/<int:pk>/', views.WorkDetail.as_view()),
     path('works/<int:pk>/<str:action>/', views.WorkAction.as_view()),

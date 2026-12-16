@@ -36,7 +36,7 @@ class DesignPartFlowTests(TestCase):
         self.assertEqual((work['taskName'], work['partNo']), ('P-001 Side plate', 'P-001'))
         self.assertEqual(self.part(side['id'])['status'], 'nesting')
 
-        for action, body in (('take', {'sheetId': sheet['id'], 'quantity': 1}), ('submit', {}), ('accept', {}),
+        for action, body in (('take', {'sheetId': sheet['id'], 'quantity': 1}), ('submit', {}), ('accept', {'checked': True}),
                              ('done', {'quantity': 3})):
             res = self.api.post(f"/api/nesting/works/{work['id']}/{action}/", body, format='json')
             self.assertEqual(res.status_code, 200, (action, res.content))
@@ -122,7 +122,7 @@ class PartStartTests(TestCase):
         self.assertNotEqual(again, work)
         self.assertEqual(self.worker_api.post(f'/api/nesting/works/{work}/submit/', {}, format='json').status_code, 400)
 
-        self.assertEqual(self.boss_api.post(f'/api/nesting/works/{again}/accept/', {}, format='json').status_code, 200)
+        self.assertEqual(self.boss_api.post(f'/api/nesting/works/{again}/accept/', {'checked': True}, format='json').status_code, 200)
         self.assertEqual(self.status()['status'], 'approved')
         self.assertEqual(self.worker_api.post(f'/api/nesting/works/{again}/done/', {'quantity': 6}, format='json').status_code, 200)
         self.assertEqual(self.status()['status'], 'cut')
@@ -149,7 +149,7 @@ class ReusableStockTests(TestCase):
         res = self.api.post(f"/api/nesting/parts/{part['id']}/start/", {'sheetId': sheet['id'], 'sheets': sheets}, format='json')
         self.assertEqual(res.status_code, 200, res.content)
         work = res.json()['openWork']['id']
-        self.api.post(f'/api/nesting/works/{work}/accept/', {}, format='json')
+        self.api.post(f'/api/nesting/works/{work}/accept/', {'checked': True}, format='json')
         return work
 
     def stock(self):

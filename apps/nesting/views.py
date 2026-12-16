@@ -13,7 +13,7 @@ from apps.core.models import Notification
 from apps.core.rbac_permissions import is_admin
 from apps.designer.models import DesignJob
 
-from .models import CuttingRun, DesignPart, NestingSheet, NestingWork, SheetUse, StockMovement, WorkPart
+from .models import CuttingRun, DesignPart, NestingSheet, NestingWork, PartImage, SheetUse, StockMovement, WorkPart
 
 
 class Refused(Exception):
@@ -114,11 +114,17 @@ def open_run(w):
     return next((r for r in w.runs.all() if r.ended_at is None), None)
 
 
+def image_row(i):
+    return {'id': i.id, 'file_name': i.file_name, 'file_url': i.file_url, 'file_size': i.file_size,
+            'uploaded_by': i.uploaded_by, 'uploaded_at': i.uploaded_at}
+
+
 def line_row(l):
     p = l.part
     return {'id': l.id, 'part_id': p.id, 'part_no': p.part_no, 'part_name': p.part_name, 'material': p.material,
             'thickness_mm': p.thickness_mm, 'quantity': l.quantity, 'done_qty': l.done_qty,
-            'file_name': p.file_name, 'file_url': p.file_url, 'revision': p.revision}
+            'file_name': p.file_name, 'file_url': p.file_url, 'revision': p.revision,
+            'images': [image_row(i) for i in p.images.all()]}
 
 
 def run_row(r):
@@ -137,6 +143,7 @@ def work_row(w):
         'required_date': w.required_date, 'remarks': w.remarks, 'status': w.status,
         'requested_by': w.requested_by, 'requested_at': w.requested_at, 'decided_by': w.decided_by,
         'decided_at': w.decided_at, 'reject_reason': w.reject_reason, 'done_by': w.done_by, 'done_at': w.done_at,
+        'checked_by': w.checked_by, 'checked_at': w.checked_at,
         'uses': [use_row(u) for u in w.uses.all()],
         'lines': [line_row(l) for l in w.lines.all()],
         'runs': [run_row(r) for r in runs],
@@ -146,7 +153,7 @@ def work_row(w):
 
 
 def works():
-    return NestingWork.objects.select_related('design_part').prefetch_related('uses__sheet', 'movements__sheet', 'lines__part', 'runs')
+    return NestingWork.objects.select_related('design_part').prefetch_related('uses__sheet', 'movements__sheet', 'lines__part__images', 'runs')
 
 
 def design_files(job):
@@ -551,6 +558,11 @@ class WorkAction(Base):
                               else 'Only the admin or the Head of Project Management can accept or reject.', 403)
             if work.status != NestingWork.REQUESTED:
                 raise Refused('This work is not waiting for approval any more.')
+            if action == 'accept' and work.lines.exists():
+                # the approver looks at each part's drawing and images before the plate is cut
+                if pick(d, 'checked', 'drawings_checked', 'drawingsChecked') is not True:
+                    raise Refused('Open the drawings and images of the parts, check them and tick "Drawings checked".')
+                work.checked_by, work.checked_at = who, timezone.now()
             work.status = NestingWork.ACCEPTED if action == 'accept' else NestingWork.REJECTED
             work.decided_by, work.decided_at = who, timezone.now()
             if action == 'reject':
@@ -953,7 +965,7 @@ def part_row(p, job=None, user=None):
         'id': p.id, 'design_job_id': p.design_job_id, 'part_no': p.part_no, 'part_name': p.part_name,
         'material': p.material, 'thickness_mm': p.thickness_mm, 'quantity': p.quantity, 'remarks': p.remarks,
         'file_name': p.file_name, 'file_url': p.file_url, 'file_size': p.file_size, 'revision': p.revision,
-        'uploaded_by': p.uploaded_by, 'uploaded_at': p.uploaded_at,
+        'uploaded_by': p.uploaded_by, 'uploaded_at': p.uploaded_at, 'images': [image_row(i) for i in p.images.all()],
         'status': status, 'cut_qty': cut, 'left_qty': max(0, p.quantity - cut),
         'cut_at': done_at if status == 'cut' else None, 'open_work': current,
         'reject_reason': last.work.reject_reason if status == 'rejected' else '',
@@ -966,7 +978,7 @@ def part_row(p, job=None, user=None):
     }
 
 
-PART_PREFETCH = ('lines__work__uses__sheet', 'lines__work__runs', 'lines__work__lines')
+PART_PREFETCH = ('lines__work__uses__sheet', 'lines__work__runs', 'lines__work__lines', 'images')
 
 
 def part_values(data, partial=False):
@@ -1091,6 +1103,56 @@ class PartDetail(Base):
         if live_lines(part):
             raise Refused('Nesting has already started on this part, so it cannot be deleted.')
         part.delete()
+        return Response(status=204)
+
+
+IMAGE_TYPES = ('png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'pdf', 'dxf', 'dwg')
+MAX_IMAGES = 30
+APPROVED_STATUSES = (NestingWork.ACCEPTED, NestingWork.CUTTING, NestingWork.DONE)
+
+
+class PartImages(Base):
+    """POST {file_url, file_name, file_size}: add a picture / PDF / DXF to a part (uploaded first to /design-files/)."""
+
+    @transaction.atomic
+    def post(self, request, pk):
+        part = DesignPart.objects.select_for_update().filter(pk=pk).first()
+        if not part:
+            raise Refused('This part does not exist.', 404)
+        d = request.data
+        url = str(pick(d, 'file_url', 'fileUrl') or '').strip()
+        name = text(d, 'file_name', 'fileName') or 'image.png'
+        # only files kept by this ERP: a link can never point somewhere else or run a script
+        if '/api/design-files/' not in url or not re.match(r'^(https?://[^\s]+|/api/[^\s]+)$', url):
+            raise Refused('Upload the file first.')
+        if name.rsplit('.', 1)[-1].lower() not in IMAGE_TYPES:
+            raise Refused('Add a picture (PNG, JPG), a PDF or a DXF / DWG file.')
+        if part.images.count() >= MAX_IMAGES:
+            raise Refused(f'A part can have at most {MAX_IMAGES} images.')
+        who = name_of(request.user)
+        PartImage.objects.create(part=part, file_name=name, file_url=url, file_size=text(d, 'file_size', 'fileSize', limit=64),
+                                 uploaded_by=who)
+        waiting = [l.work for l in part.lines.select_related('work') if l.work.status == NestingWork.REQUESTED]
+        for work in waiting:
+            notify('projects', f'New image for {work.number}', f'{who} added {name} to {part.part_no} {part.part_name}. '
+                   'Check it before approving.', f'/nesting/cutting?check={work.pk}', 'approval_request')
+        part = DesignPart.objects.prefetch_related(*PART_PREFETCH).get(pk=part.pk)
+        return Response(part_row(part, live_jobs().filter(pk=part.design_job_id).first(), request.user), status=201)
+
+
+class PartImageDetail(Base):
+    """DELETE: take an image off a part, while no approved work of the part relies on it."""
+
+    @transaction.atomic
+    def delete(self, request, pk):
+        image = PartImage.objects.select_related('part').filter(pk=pk).first()
+        if not image:
+            raise Refused('This image does not exist.', 404)
+        checked = [l.work for l in image.part.lines.select_related('work')
+                   if l.work.status in APPROVED_STATUSES and l.work.checked_at and l.work.checked_at >= image.uploaded_at]
+        if checked:
+            raise Refused(f'{checked[0].number} was approved with this image, so it stays.')
+        image.delete()
         return Response(status=204)
 
 

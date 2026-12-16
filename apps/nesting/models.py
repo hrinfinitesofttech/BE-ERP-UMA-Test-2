@@ -77,6 +77,9 @@ class NestingWork(models.Model):
     decided_by = models.CharField(max_length=150, blank=True, default='')
     decided_at = models.DateTimeField(null=True, blank=True)
     reject_reason = models.CharField(max_length=255, blank=True, default='')
+    # the approver opened the drawings and images of the parts and found them right, before approving
+    checked_by = models.CharField(max_length=150, blank=True, default='')
+    checked_at = models.DateTimeField(null=True, blank=True)
     done_by = models.CharField(max_length=150, blank=True, default='')
     done_at = models.DateTimeField(null=True, blank=True)
 
@@ -173,3 +176,22 @@ class DesignPart(models.Model):
 
     def __str__(self):
         return f'{self.part_no} {self.part_name}'
+
+
+class PartImage(models.Model):
+    """
+    A picture or file added to a part in Cutting Work (a photo, a screenshot of the nesting, a PDF or DXF). The approver
+    looks at it next to the drawing and checks that the design is right before the part is cut.
+    """
+    part = models.ForeignKey(DesignPart, on_delete=models.CASCADE, related_name='images')
+    file_name = models.CharField(max_length=255)
+    file_url = models.TextField()
+    file_size = models.CharField(max_length=64, blank=True, default='')
+    uploaded_by = models.CharField(max_length=150, blank=True, default='')
+    uploaded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f'{self.part.part_no}: {self.file_name}'

@@ -51,7 +51,9 @@ class PlateRunTests(TestCase):
         self.assertEqual(self.api['S1'].get('/api/nesting/works/').json()['myApprover'], 'Pankaj')
         self.assertEqual(self.act(w['id'], 'start').status_code, 400)                 # not approved yet
         self.assertEqual(self.act(w['id'], 'accept', 'A2').status_code, 403)
-        self.assertEqual(self.act(w['id'], 'accept', 'P1').status_code, 200)
+        # Pankaj approves only after ticking that the drawings and images were checked
+        self.assertEqual(self.act(w['id'], 'accept', 'P1').status_code, 400)
+        self.assertEqual(self.act(w['id'], 'accept', 'P1', checked=True).status_code, 200)
         self.assertEqual(self.now()['P-001']['status'], 'approved')
 
         self.assertEqual(self.act(w['id'], 'end').status_code, 400)                   # not started
@@ -106,6 +108,6 @@ class PlateRunTests(TestCase):
         ext = self.api['S1'].post('/api/nesting/works/', {'projectType': 'external', 'customerName': 'ABC', 'taskName': 'Flange',
                                                           'quantity': 3, 'sheetId': self.sheet['id']}, format='json').json()
         self.assertEqual(ext['status'], 'requested')
-        self.act(ext['id'], 'accept', 'P1')
+        self.act(ext['id'], 'accept', 'P1')   # not design parts: no drawings to check
         self.act(ext['id'], 'start')
         self.assertEqual(self.act(ext['id'], 'end', quantity=3).json()['status'], 'done')
