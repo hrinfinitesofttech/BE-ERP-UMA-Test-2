@@ -1,4 +1,5 @@
 """API under /api/nesting/ : design parts and designs to cut, cutting works and the nesting sheet store."""
+import re
 from datetime import datetime
 
 from django.db import transaction
@@ -192,6 +193,115 @@ def take_sheet(work, sheet, qty, who):
                                  remarks=f'Customer material ({sheet.customer_name})' if sheet.customer_name else '')
 
 
+
+# ------------------------------------------------------------------ store items kept at the Nesting store
+STORE_PREFIX = 'item:'
+PIECE_UNITS = {'NOS', 'NO', 'PCS', 'PC', 'SHEET', 'SHEETS', 'PLATE', 'PLATES'}
+
+
+def store_per_sheet(item):
+    """How much of the item's unit is one sheet: 1 for a NOS item, else the second unit (KG per NOS) or the weight
+    from thickness x length x width. 0 when it cannot be told."""
+    from apps.store import catalog as C
+    uom = (item.uom or '').strip().upper()
+    if uom in PIECE_UNITS:
+        return 1.0
+    if (item.alt_unit or '').strip().upper() in PIECE_UNITS and (item.alt_factor or 0) > 0:
+        return float(item.alt_factor)
+    if uom in ('KG', 'KGS'):
+        return C.kg_per_piece(f'{item.material_grade} {item.sub_category} {item.item_name}',
+                              item.thickness_mm, item.length_mm, item.width_mm)
+    return 0.0
+
+
+def store_material(item):
+    """MS, SS 304, SS 316... as the nesting store writes it."""
+    from apps.store import catalog as C
+    g = C._grade(f'{item.material_grade} {item.sub_category} {item.item_name}')
+    return {'SS304': 'SS 304', 'SS316': 'SS 316', 'SS310': 'SS 310'}.get(g, g or (item.material_grade or 'MS')[:60])
+
+
+def store_thickness(item):
+    if item.thickness_mm:
+        return float(item.thickness_mm)
+    m = re.search(r'(\d+(?:\.\d+)?)\s*mm', f'{item.variant} {item.item_name}', re.I)
+    return float(m.group(1)) if m else 0.0
+
+
+def store_sheet_items():
+    """Store items whose Location says Nesting (on the item or on its stock), as sheets the nesting pickers list.
+    Quantity = whole sheets in stock."""
+    from django.db.models import Q
+    from apps.store import stock as STK
+    from apps.store.models import ItemMaster, StockBalance
+    codes = set(StockBalance.objects.filter(location__icontains='nesting', quantity__gt=0).values_list('item_code', flat=True))
+    rows = []
+    items = ItemMaster.objects.exclude(status='Inactive').filter(Q(storage_location__icontains='nesting') | Q(item_code__in=codes))
+    for it in items.order_by('item_code'):
+        per = store_per_sheet(it)
+        if per <= 0:
+            continue
+        stock = STK.total_for(it.item_code)
+        pieces = int(stock / per + 1e-6)
+        if pieces < 1:
+            continue
+        rows.append({
+            'id': f'{STORE_PREFIX}{it.pk}', 'sheet_no': it.item_code, 'material': store_material(it),
+            'grade': it.material_grade, 'thickness_mm': store_thickness(it), 'length_mm': it.length_mm or 0,
+            'width_mm': it.width_mm or 0, 'quantity': pieces, 'is_offcut': False, 'parent_no': '',
+            'location': it.storage_location, 'remarks': it.item_name, 'customer_name': '', 'project_id': '',
+            'owner': 'company', 'source': 'store', 'item_code': it.item_code, 'item_name': it.item_name,
+            'uom': it.uom, 'per_sheet': per, 'stock': stock,
+        })
+    return rows
+
+
+def from_store(pk, qty, work, who):
+    """Sheets of a store item (Location: Nesting) taken for a work: out of the store stock (KG or NOS) and into the
+    nesting store lot of that item, from where the work takes them as any other sheet."""
+    from apps.store import stock as STK
+    from apps.store.models import ItemMaster
+    item = ItemMaster.objects.select_for_update().filter(pk=pk).first()
+    if not item:
+        raise Refused('This store item does not exist.')
+    per = store_per_sheet(item)
+    if per <= 0:
+        raise Refused(f'{item.item_code}: the weight of one sheet is not known. Set its size or second unit in the item master.')
+    have = int(STK.total_for(item.item_code) / per + 1e-6)
+    if qty > have:
+        raise Refused(f'Only {have} sheet(s) of {item.item_code} are in the store.')
+    material, thickness = store_material(item), store_thickness(item)
+    check_sheet_for(work, NestingSheet(material=material, thickness_mm=thickness))
+    out = round(qty * per, 3)
+    try:
+        STK.move(item.item_code, -out, 'Issue to Nesting', work.number, name=item.item_name, by=who, item=item)
+    except STK.StockError as e:
+        raise Refused(str(e))
+    mark = f'From store {item.item_code}'
+    sheet = NestingSheet.objects.select_for_update().filter(remarks=mark, is_offcut=False, customer_name='').first()
+    if not sheet:
+        sheet = NestingSheet.objects.create(
+            material=material, grade=(item.material_grade or '')[:60], thickness_mm=thickness, length_mm=item.length_mm or 0,
+            width_mm=item.width_mm or 0, quantity=0, location=(item.storage_location or 'Nesting')[:100], remarks=mark,
+            created_by=who)
+    sheet.quantity += qty
+    sheet.save(update_fields=['quantity'])
+    StockMovement.objects.create(sheet=sheet, work=work, kind='add', quantity=qty, by=who,
+                                 remarks=f'{mark}: {out:g} {item.uom} ({item.item_name})'[:255])
+    return sheet
+
+
+def sheet_from(d, work, qty, who):
+    """The sheet chosen on a form: a nesting store lot, or a store item kept at Nesting (id "item:<pk>")."""
+    sid = str(pick(d, 'sheet_id', 'sheetId') or '').strip()
+    if sid.startswith(STORE_PREFIX):
+        return from_store(sid[len(STORE_PREFIX):], qty, work, who)
+    sheet = NestingSheet.objects.select_for_update().filter(pk=sid).first() if sid.isdigit() else None
+    if not sheet:
+        raise Refused('Select a sheet from the store.')
+    return sheet
+
+
 def may_change(user, work):
     return str(user.id) == work.requested_by_id or can_approve(user)
 
@@ -280,12 +390,11 @@ class Works(Base):
                 material_note=text(d, 'material_note', 'materialNote'), required_date=day(d, 'required_date', 'requiredDate'),
                 remarks=text(d, 'remarks', limit=2000), requested_by=name_of(request.user), requested_by_id=str(request.user.id))
             if sheet_id:                                   # the plate chosen on the form: taken now, sent for approval
-                sheet = NestingSheet.objects.select_for_update().filter(pk=sheet_id).first()
-                if not sheet:
-                    raise Refused('Select a sheet from the store.')
                 who = name_of(request.user)
-                take_sheet(work, sheet, whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1)
-                           if pick(d, 'sheets', 'sheet_quantity', 'sheetQuantity') is not None else 1, who)
+                count = whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1) \
+                    if pick(d, 'sheets', 'sheet_quantity', 'sheetQuantity') is not None else 1
+                sheet = sheet_from(d, work, count, who)
+                take_sheet(work, sheet, count, who)
                 work.status = NestingWork.REQUESTED
                 work.save(update_fields=['status'])
                 notify('projects', 'Plate cutting needs your approval',
@@ -414,10 +523,8 @@ class WorkAction(Base):
             if action == 'done' and (work.status not in approved or not plates_out):
                 raise Refused('Cutting can be done only after the plate is taken and the work is approved.')
             if action == 'take':
-                sheet = NestingSheet.objects.select_for_update().filter(pk=pick(d, 'sheet_id', 'sheetId')).first()
-                if not sheet:
-                    raise Refused('Select a sheet from the store.')
-                take_sheet(work, sheet, whole(d, 'Number of sheets', 'quantity', minimum=1), who)
+                count = whole(d, 'Number of sheets', 'quantity', minimum=1)
+                take_sheet(work, sheet_from(d, work, count, who), count, who)
                 work.status = NestingWork.PLANNING
             else:
                 qty = whole(d, 'Cut quantity', 'quantity', minimum=1)
@@ -533,6 +640,8 @@ class Sheets(Base):
         history = StockMovement.objects.select_related('sheet', 'work')[:300]
         return Response({
             'items': [sheet_row(s) for s in sheets],
+            # store items whose Location is the Nesting store: listed in the sheet pickers too
+            'store_items': store_sheet_items(),
             'history': [{'id': m.id, 'sheet_no': m.sheet.sheet_no, 'material': m.sheet.material,
                          'thickness_mm': m.sheet.thickness_mm, 'kind': m.kind, 'quantity': m.quantity,
                          'work_number': m.work.number if m.work else '', 'by': m.by, 'at': m.at,
@@ -864,8 +973,7 @@ class PartStart(Base):
         if open_work(part_works) and status != 'rejected':
             raise Refused('Cutting of this part is already started.')
         d, who = request.data, name_of(request.user)
-        sheet = NestingSheet.objects.select_for_update().filter(pk=pick(d, 'sheet_id', 'sheetId')).first()
-        if not sheet:
+        if not str(pick(d, 'sheet_id', 'sheetId') or '').strip():
             raise Refused('Select the sheet from the Sheet Store.')
         sheets = whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1)
         qty = whole(d, 'Quantity to cut', 'quantity', minimum=1) if pick(d, 'quantity') is not None else part.quantity - cut
@@ -877,6 +985,7 @@ class PartStart(Base):
                 task_name=f'{part.part_no} {part.part_name}'[:255], quantity=qty,
                 material_note=', '.join(x for x in (part.material, f'{part.thickness_mm:g} mm' if part.thickness_mm else '') if x),
                 remarks=text(d, 'remarks', limit=2000), requested_by=who, requested_by_id=str(request.user.id))
+        sheet = sheet_from(d, work, sheets, who)
         take_sheet(work, sheet, sheets, who)
         work.status, work.reject_reason, work.decided_by, work.decided_at = NestingWork.REQUESTED, '', '', None
         work.requested_by, work.requested_by_id = who, str(request.user.id)
