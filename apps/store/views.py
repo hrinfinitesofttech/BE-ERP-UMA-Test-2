@@ -119,6 +119,33 @@ class ItemCategoryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         self.perform_create(serializer)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
+    def perform_update(self, serializer):
+        """A renamed category is renamed on its items too (items keep the category by name)."""
+        old = ItemCategory.objects.get(pk=serializer.instance.pk)
+        cat = serializer.save()
+        if old.name != cat.name:
+            field = 'sub_category' if cat.parent_id else 'category'
+            q = ItemMaster.all_objects.filter(**{field: old.name})
+            if cat.parent_id:
+                parent = ItemCategory.all_objects.filter(id=cat.parent_id).first()
+                if parent:
+                    q = q.filter(category=parent.name)
+            q.update(**{field: cat.name})
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import ValidationError
+        if ItemCategory.objects.filter(parent_id=instance.id).exists():
+            raise ValidationError({'error': f'"{instance.name}" still has sub categories. Remove them first.'})
+        if instance.parent_id:
+            parent = ItemCategory.all_objects.filter(id=instance.parent_id).first()
+            used = ItemMaster.objects.filter(sub_category=instance.name, category=parent.name if parent else '')
+        else:
+            used = ItemMaster.objects.filter(category=instance.name)
+        n = used.exclude(status='Inactive').count()
+        if n:
+            raise ValidationError({'error': f'{n} item(s) are in "{instance.name}". Move them to another category first.'})
+        instance.delete(user=self.request.user)
+
 
 class UOMMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = UOMMaster.objects.all().order_by('-id')
@@ -148,6 +175,13 @@ class ItemMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        if not str(data.get('item_code') or data.get('itemCode') or '').strip():
+            # no code typed: the next free one of its sub-category (MS-PLT-001), else of its main category
+            from .catalog import item_code_for
+            data['item_code'] = item_code_for(data.get('category') or data.get('categoryName') or '',
+                                              data.get('sub_category') or data.get('subCategory') or '')
+            data.pop('itemCode', None)
+            data['id'] = data['item_code']                # a number the browser made up is not kept
         if not data.get('id'):
             data['id'] = data.get('item_code') or data.get('itemCode') or f"ITM-{ItemMaster.all_objects.count() + 1:04d}"
         if 'item_code' not in data:
@@ -191,7 +225,46 @@ class ItemMasterViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 STK.move(item.item_code, opening, 'Opening Stock', item.item_code,
                          warehouse_id=STK.line_value(data, 'defaultWarehouseId', 'warehouseId') or 'WH-001',
                          name=item.item_name, rate=item.unit_cost, by=getattr(request.user, 'username', ''), item=item)
+            if item.storage_location:
+                StockBalance.objects.filter(item_code=item.item_code).update(location=item.storage_location[:100])
         return Response(self.get_serializer(item).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='stock-in')
+    def stock_in(self, request, pk=None):
+        """Stock put in by hand (old stock found in the store, stock count, material without a GRN).
+        qty in the item's unit, or in its second unit (inAltUnit) which is turned into the main unit by altFactor."""
+        item = self.get_object()
+        d = request.data
+        qty = STK._f(STK.line_value(d, 'quantity', 'qty'))
+        alt = str(STK.line_value(d, 'inAltUnit', 'in_alt_unit') or '').lower() in ('1', 'true', 'yes')
+        if alt:
+            if not item.alt_unit or not item.alt_factor:
+                return Response({'error': f'{item.item_name} has no second unit set.'}, status=status.HTTP_400_BAD_REQUEST)
+            qty = qty * item.alt_factor
+        if qty <= 0:
+            return Response({'error': 'Give a quantity more than 0.'}, status=status.HTTP_400_BAD_REQUEST)
+        rate = STK._f(STK.line_value(d, 'rate', 'unitRate'))
+        location = str(STK.line_value(d, 'location', 'storageLocation') or item.storage_location or '').strip()[:100]
+        ref = str(STK.line_value(d, 'reference', 'projectNumber', 'jobNumber', 'remarks') or '').strip()[:64] or \
+            f"MANUAL-{datetime.now().strftime('%Y%m%d')}"
+        warehouse = str(STK.line_value(d, 'warehouseId', 'warehouse_id') or 'WH-001')
+        try:
+            with transaction.atomic():
+                closing = STK.move(item.item_code, qty, 'Manual Stock In', ref, warehouse_id=warehouse,
+                                   name=item.item_name, rate=rate or item.unit_cost,
+                                   by=getattr(request.user, 'username', ''), item=item)
+                if location:
+                    StockBalance.objects.filter(item_code=item.item_code, warehouse_id__iexact=warehouse).update(location=location)
+                if location and location != item.storage_location:
+                    item.storage_location = location
+                    item.save(update_fields=['storage_location', 'updated_at'])
+                if rate and not item.unit_cost:
+                    item.unit_cost = rate
+                    item.save(update_fields=['unit_cost', 'updated_at'])
+        except STK.StockError as ex:
+            return Response({'error': str(ex)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'itemCode': item.item_code, 'added': qty, 'uom': item.uom, 'stock': closing,
+                         'reference': ref, 'location': location})
 
     @action(detail=False, methods=['post'], url_path='import-excel')
     def import_excel(self, request):

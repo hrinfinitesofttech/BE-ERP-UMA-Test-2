@@ -7,6 +7,11 @@ class ItemCategory(SoftDeleteModel):
     name = models.CharField(max_length=100)
     code = models.CharField(max_length=50, unique=True)
     description = models.TextField(blank=True, default='')
+    # a main category has no parent; a sub-category names its main category's id
+    parent_id = models.CharField(max_length=64, blank=True, default='')
+    # the types / sizes of a sub-category ("2mm, 3mm" or "HR Sheet, CR Sheet"), one per line
+    options = models.TextField(blank=True, default='')
+    sort_order = models.IntegerField(default=0)
 
     class Meta:
         verbose_name = 'Item Category'
@@ -41,6 +46,14 @@ class ItemMaster(SoftDeleteModel):
     base_name = models.CharField(max_length=200, blank=True, default='')
     size = models.CharField(max_length=120, blank=True, default='')
     material_grade = models.CharField(max_length=60, blank=True, default='')
+    variant = models.CharField(max_length=60, blank=True, default='')          # type / size from the sub-category
+    thickness_mm = models.FloatField(null=True, blank=True)
+    length_mm = models.FloatField(null=True, blank=True)
+    width_mm = models.FloatField(null=True, blank=True)
+    storage_location = models.CharField(max_length=100, blank=True, default='')
+    # a second unit: 1 alt_unit = alt_factor x uom (1 Sheet = 176.6 KG, 1 Packet = 2.5 KG)
+    alt_unit = models.CharField(max_length=20, blank=True, default='')
+    alt_factor = models.FloatField(default=0)
     hsn_sac = models.CharField(max_length=50, default='7219')
     gst_rate = models.FloatField(default=18.0)
     uom = models.CharField(max_length=30, default='Kg')

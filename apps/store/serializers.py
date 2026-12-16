@@ -26,7 +26,8 @@ class ItemCategorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ItemCategory
-        fields = ['id', 'name', 'code', 'categoryCode', 'categoryName', 'description']
+        fields = ['id', 'name', 'code', 'categoryCode', 'categoryName', 'description', 'parent_id', 'options',
+                  'sort_order']
 
 
 class UOMMasterSerializer(serializers.ModelSerializer):
@@ -116,6 +117,13 @@ class ItemMasterSerializer(serializers.ModelSerializer):
             'base_name',
             'size',
             'material_grade',
+            'variant',
+            'thickness_mm',
+            'length_mm',
+            'width_mm',
+            'storage_location',
+            'alt_unit',
+            'alt_factor',
             'hsn_sac',
             'hsnSac',
             'gst_rate',
@@ -152,6 +160,14 @@ class ItemMasterSerializer(serializers.ModelSerializer):
             'reorderLevel': 'reorder_level',
             'drawingNumber': 'drawing_number',
             'brandMake': 'brand_make',
+            'baseName': 'base_name',
+            'materialGrade': 'material_grade',
+            'thicknessMm': 'thickness_mm',
+            'lengthMm': 'length_mm',
+            'widthMm': 'width_mm',
+            'storageLocation': 'storage_location',
+            'altUnit': 'alt_unit',
+            'altFactor': 'alt_factor',
         }
         for camel, snake in mapping.items():
             if camel in data and snake not in data:
@@ -162,6 +178,12 @@ class ItemMasterSerializer(serializers.ModelSerializer):
         for k in ('item_type', 'uom', 'status'):
             if k in data and not str(data.get(k) or '').strip():
                 data.pop(k)
+        # empty sizes are "not given", not an error
+        for k in ('thickness_mm', 'length_mm', 'width_mm'):
+            if k in data and str(data.get(k) if data.get(k) is not None else '').strip() == '':
+                data[k] = None
+        if 'alt_factor' in data and str(data.get('alt_factor') if data.get('alt_factor') is not None else '').strip() == '':
+            data['alt_factor'] = 0
         return super().to_internal_value(data)
 
 
