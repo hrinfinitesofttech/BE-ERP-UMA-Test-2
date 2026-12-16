@@ -208,6 +208,7 @@ api_router.register(r'project-jobs', ProjectJobMasterViewSet, basename='project-
 api_router.register(r'planning-stages', ProjectPlanningStageViewSet, basename='planning-stage')
 from apps.projects.planning_record_views import ProjectPlanningRecordViewSet  # noqa: E402
 from apps.projects.data_reset import DataResetView  # noqa: E402
+from apps.store.item_list import ItemListFormatView, ItemListImportView  # noqa: E402
 api_router.register(r'planning-records', ProjectPlanningRecordViewSet, basename='planning-record')
 api_router.register(r'project-milestones', ProjectMilestoneViewSet, basename='project-milestone')
 api_router.register(r'project-tasks', ProjectTaskViewSet, basename='project-task')
@@ -380,6 +381,8 @@ urlpatterns = [
     path('api/data-changes/', batch_views.data_changes, name='api-data-changes'),
     path('api/health/', SystemHealthView.as_view(), name='api-health'),
     path('api/data-reset/', DataResetView.as_view(), name='api-data-reset'),
+    path('api/items/item-list-format/', ItemListFormatView.as_view(), name='api-item-list-format'),
+    path('api/items/item-list-import/', ItemListImportView.as_view(), name='api-item-list-import'),
     path('api/system/health/', SystemHealthView.as_view(), name='api-system-health'),
     path('api/system/deploy/', SystemDeployView.as_view(), name='api-system-deploy'),
     path('api/system/clear-all-data/', SystemClearDataView.as_view(), name='api-system-clear-all-data'),

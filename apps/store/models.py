@@ -37,6 +37,10 @@ class ItemMaster(SoftDeleteModel):
     specification = models.TextField(blank=True, default='')
     drawing_number = models.CharField(max_length=100, blank=True, default='')
     brand_make = models.CharField(max_length=100, blank=True, default='')
+    # the parts of the name, as the store item list (Excel) gives them; item_name is made from them
+    base_name = models.CharField(max_length=200, blank=True, default='')
+    size = models.CharField(max_length=120, blank=True, default='')
+    material_grade = models.CharField(max_length=60, blank=True, default='')
     hsn_sac = models.CharField(max_length=50, default='7219')
     gst_rate = models.FloatField(default=18.0)
     uom = models.CharField(max_length=30, default='Kg')
