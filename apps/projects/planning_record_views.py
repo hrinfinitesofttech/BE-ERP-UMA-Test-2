@@ -2,7 +2,8 @@
 /api/planning-records/  -  the Project Planning records (production plan + task progress) on the server.
 
 The screens send the whole record as they hold it; it is stored and returned unchanged (plain JSON, no key
-renaming), so every computer sees the same plan.
+renaming), so every computer sees the same plan. A task's progress is changed only by its own department
+(plan_access): other changes to it are put back and listed in the answer as notAllowed.
 """
 from rest_framework import permissions, status, viewsets
 from rest_framework.parsers import JSONParser
@@ -12,6 +13,7 @@ from rest_framework.response import Response
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from .data_reset import last_reset
 from .models import ProjectPlanningRecordStore
+from .plan_access import guard_plan
 
 
 def _out(obj):
@@ -55,6 +57,9 @@ class ProjectPlanningRecordViewSet(SoftDeleteViewSetMixin, viewsets.ViewSet):
         body['id'] = rid
         obj = ProjectPlanningRecordStore.all_objects.filter(id=rid).first()
         created = obj is None
+        refused = []
+        if not created:
+            body, refused = guard_plan(request.user, obj.data or {}, body)
         if created:
             # a browser still holding a plan from before the shop-floor data was cleared must not bring it back
             reset = last_reset()
@@ -69,7 +74,10 @@ class ProjectPlanningRecordViewSet(SoftDeleteViewSetMixin, viewsets.ViewSet):
         obj.is_active = True
         obj.deleted_at = None
         obj.save()
-        return Response(_out(obj), status=201 if created else 200)
+        out = _out(obj)
+        if refused:
+            out['notAllowed'] = refused
+        return Response(out, status=201 if created else 200)
 
     def create(self, request):
         return self._save(request)
