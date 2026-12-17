@@ -1271,12 +1271,33 @@ class QuotationSerializer(UniversalModelSerializerMixin, serializers.ModelSerial
         rep['salesPersonId'] = instance.sales_person_id
         rep['salesPersonName'] = instance.sales_person_name
         from .quotation_approval import show_approvals
-        rep['revisions'] = show_approvals(instance, revs)
+        in_list = isinstance(getattr(self, 'parent', None), serializers.ListSerializer)
+        records = None
+        if in_list:
+            # a list reads every approval record once, not once per quotation
+            if getattr(self, '_approval_records', None) is None:
+                from collections import defaultdict
+                from .models import QuotationApproval
+                by_quote = defaultdict(dict)
+                for r in QuotationApproval.objects.all():
+                    by_quote[r.quotation_id][r.revision] = r
+                self._approval_records = by_quote
+            records = self._approval_records.get(instance.id, {})
+        rep['revisions'] = show_approvals(instance, revs, records)
         # may the signed-in user approve it (the person's approver, else the sales manager rule)
         request = self.context.get('request')
         if request is not None and request.user.is_authenticated:
             from .quotation_approval import can_decide
-            rep['canIApprove'] = can_decide(request.user, instance)
+            if in_list:
+                memo = getattr(self, '_can_decide', None)
+                if memo is None:
+                    memo = self._can_decide = {}
+                who = (instance.sales_person_id, instance.sales_person_name)
+                if who not in memo:
+                    memo[who] = can_decide(request.user, instance)
+                rep['canIApprove'] = memo[who]
+            else:
+                rep['canIApprove'] = can_decide(request.user, instance)
         rep['items'] = items
         rep['subtotal'] = subtotal
         rep['taxAmount'] = tax_amount

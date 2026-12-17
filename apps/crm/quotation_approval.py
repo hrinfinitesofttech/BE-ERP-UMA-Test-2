@@ -79,9 +79,11 @@ def record_approval(quotation, revision, user):
         defaults={'fingerprint': fingerprint(revision), 'approved_by': approver_name(user)})[0]
 
 
-def show_approvals(quotation, revisions):
-    """What the screens are told: approvedBy comes only from a valid approval record."""
-    records = {r.revision: r for r in QuotationApproval.objects.filter(quotation_id=quotation.id)}
+def show_approvals(quotation, revisions, records=None):
+    """What the screens are told: approvedBy comes only from a valid approval record.
+    records: this quotation's approval records by revision, when the caller has read them already (lists)."""
+    if records is None:
+        records = {r.revision: r for r in QuotationApproval.objects.filter(quotation_id=quotation.id)}
     out = []
     for rev in revisions:
         if not isinstance(rev, dict):

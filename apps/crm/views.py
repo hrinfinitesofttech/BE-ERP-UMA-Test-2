@@ -871,7 +871,7 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
 
 class CustomerViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
-    queryset = Customer.objects.all().order_by('-created_at')
+    queryset = Customer.objects.all().prefetch_related('contacts').order_by('-created_at')
     serializer_class = CustomerSerializer
     permission_classes = [permissions.IsAuthenticated]
 

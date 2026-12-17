@@ -33,14 +33,32 @@ class LedgerSerializer(serializers.ModelSerializer):
                   'party_id', 'status', 'is_system', 'sort_order', 'balance', 'gstin', 'pan', 'credit_days', 'credit_limit', 'cost_centre', 'address']
 
     def get_nature(self, obj):
+        # every group's top group read once per answer (a list asked the database once per ledger and level)
+        roots = getattr(self, '_roots', None)
+        if roots is None:
+            rows = {g['id']: g for g in AccountGroup.objects.values('id', 'parent_id', 'nature')}
+            roots = {}
+            for gid in rows:
+                g, seen = rows[gid], set()
+                while g['parent_id'] and g['parent_id'] in rows and g['id'] not in seen:
+                    seen.add(g['id'])
+                    g = rows[g['parent_id']]
+                roots[gid] = g['nature']
+            self._roots = roots
+        if obj.group_id in roots:
+            return roots[obj.group_id]
         g = obj.group
         while g.parent_id:
             g = g.parent
         return g.nature
 
     def get_balance(self, obj):
-        agg = obj.entries.aggregate(d=Sum('debit'), c=Sum('credit'))
-        signed = obj.signed_opening + (agg['d'] or 0) - (agg['c'] or 0)
+        if hasattr(obj, 'sum_debit'):   # added up by the list query
+            d, c = obj.sum_debit, obj.sum_credit
+        else:
+            agg = obj.entries.aggregate(d=Sum('debit'), c=Sum('credit'))
+            d, c = agg['d'], agg['c']
+        signed = obj.signed_opening + (d or 0) - (c or 0)
         return {'amount': float(abs(signed)), 'type': 'Dr' if signed >= 0 else 'Cr'}
 
 
@@ -128,6 +146,13 @@ class AccountGroupViewSet(viewsets.ModelViewSet):
 class LedgerViewSet(viewsets.ModelViewSet):
     queryset = Ledger.objects.select_related('group', 'group__parent').all()
     serializer_class = LedgerSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action == 'list':
+            # a GROUP BY query ignores the model's default order: keep the order the list always had
+            qs = qs.annotate(sum_debit=Sum('entries__debit'), sum_credit=Sum('entries__credit')).order_by(*(Ledger._meta.ordering or ['id']))
+        return qs
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = None
     search_fields = ['name']

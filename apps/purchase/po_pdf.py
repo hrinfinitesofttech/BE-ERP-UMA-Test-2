@@ -14,6 +14,7 @@ from reportlab.platypus import (
     HRFlowable,
 )
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from apps.hr.pdf_common import logo as company_logo
 from reportlab.lib.enums import TA_LEFT, TA_RIGHT, TA_CENTER, TA_JUSTIFY
 
 
@@ -311,7 +312,16 @@ def generate_po_pdf(po, payload=None) -> bytes:
         ]
     ]
 
-    header_table = Table(header_table_data, colWidths=[printable_w * 0.64, printable_w * 0.36])
+    # company logo on the left, over both letterhead rows (left out if the logo file cannot be read)
+    logo_img = company_logo(28)
+    if logo_img is not None:
+        logo_w = 32 * mm
+        header_table_data = [[logo_img if i == 0 else ''] + row for i, row in enumerate(header_table_data)]
+        rest_w = printable_w - logo_w
+        col_widths = [logo_w, rest_w * 0.64, rest_w * 0.36]
+    else:
+        col_widths = [printable_w * 0.64, printable_w * 0.36]
+    header_table = Table(header_table_data, colWidths=col_widths)
     header_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
@@ -319,6 +329,8 @@ def generate_po_pdf(po, payload=None) -> bytes:
         ('TOPPADDING', (0, 0), (-1, -1), 1),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 1),
     ]))
+    if logo_img is not None:
+        header_table.setStyle(TableStyle([('SPAN', (0, 0), (0, 1)), ('VALIGN', (0, 0), (0, 1), 'MIDDLE')]))
     story.append(header_table)
     story.append(Spacer(1, 1.5 * mm))
     story.append(HRFlowable(width="100%", thickness=1.5, color=c_primary, spaceBefore=1, spaceAfter=2.5 * mm))
