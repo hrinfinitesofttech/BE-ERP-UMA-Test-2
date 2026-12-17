@@ -489,6 +489,58 @@ class EnquirySerializer(UniversalModelSerializerMixin, serializers.ModelSerializ
     machine_product = serializers.CharField(required=False, allow_blank=True, default='')
     requirement = serializers.CharField(required=False, allow_blank=True, default='')
 
+    def validate_products(self, value):
+        """The products asked for: each with a name, a quantity of at least 1, a unit and its technical specification."""
+        if value in (None, ''):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError('Send the products as a list.')
+        if len(value) > 100:
+            raise serializers.ValidationError('An enquiry can have at most 100 products.')
+        out = []
+        for n, row in enumerate(value, 1):
+            if not isinstance(row, dict):
+                raise serializers.ValidationError(f'Product {n} is not valid.')
+            name = str(row.get('name') or row.get('product_name') or row.get('productName') or '').strip()[:200]
+            spec = str(row.get('specification') or '').strip()[:20000]
+            if not name and not spec:
+                continue          # an empty row left in the form
+            if not name:
+                raise serializers.ValidationError(f'Enter the name of product {n}.')
+            try:
+                qty = int(float(row.get('quantity'))) if row.get('quantity') not in (None, '') else 1
+            except (TypeError, ValueError):
+                raise serializers.ValidationError(f'{name}: the quantity must be a number.')
+            if qty < 1:
+                raise serializers.ValidationError(f'{name}: the quantity must be at least 1.')
+            out.append({'name': name, 'quantity': qty, 'unit': str(row.get('unit') or 'Nos').strip()[:30], 'specification': spec})
+        return out
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        products = attrs.get('products')
+        if products:
+            # the old single fields sum up the products, for every screen that reads only them
+            names = [p['name'] for p in products]
+            attrs['machine_product'] = ', '.join(names)[:200]
+            attrs['quantity'] = sum(p['quantity'] for p in products)
+            text = '\n\n'.join(f"{n}. {p['name']} × {p['quantity']} {p['unit']}" + (f"\n{p['specification']}" if p['specification'] else '')
+                                 for n, p in enumerate(products, 1)) if len(products) > 1 else products[0]['specification']
+            if text:
+                attrs['requirement'] = attrs['specification'] = text
+            # worked out here, not sent: kept by update() although a PATCH only writes the fields sent
+            self._from_products = {k: attrs[k] for k in ('machine_product', 'quantity') + (('requirement', 'specification') if text else ())}
+        return attrs
+
+    def update(self, instance, validated_data):
+        derived = getattr(self, '_from_products', None)
+        instance = super().update(instance, validated_data)
+        if derived:
+            for k, v in derived.items():
+                setattr(instance, k, v)
+            instance.save(update_fields=list(derived))
+        return instance
+
     class Meta:
         model = Enquiry
         fields = [
@@ -514,6 +566,7 @@ class EnquirySerializer(UniversalModelSerializerMixin, serializers.ModelSerializ
             'specification',
             'technical_clarifications',
             'attachments',
+            'products',
             'remarks',
             'expected_delivery',
             'assigned_person_id',

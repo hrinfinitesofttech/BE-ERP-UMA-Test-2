@@ -139,6 +139,9 @@ class Enquiry(SoftDeleteModel):
     specification = models.TextField(blank=True, default='')
     technical_clarifications = models.TextField(blank=True, default='')
     attachments = models.JSONField(default=list, blank=True)
+    # one enquiry can ask for several products: [{name, quantity, unit, specification}] (machine_product, quantity
+    # and requirement above then sum them up for the lists and the quotation)
+    products = models.JSONField(default=list, blank=True)
     remarks = models.TextField(blank=True, default='')
     expected_delivery = models.CharField(max_length=50, blank=True, default='')
     assigned_person_id = models.CharField(max_length=64, blank=True, default='')

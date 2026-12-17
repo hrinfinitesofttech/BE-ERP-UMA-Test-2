@@ -7,22 +7,25 @@ payments), the documents still to be made, the work done per department, and the
 Nothing is made up: what is not in the ERP comes back empty / 0. Amounts are only sent to people who may see
 project amounts (sees_project_amounts).
 """
+import re
+
 from django.db.models import Q
 
-from apps.core.models import AuditLog
+from apps.core.models import AuditLog, Notification
 from apps.crm.models import CustomerPO, Enquiry, FollowUp, Lead, Quotation, SalesOrder
 from apps.accounting.models import CustomerReceipt, SalesInvoice
+from apps.accounting.finance_models import JobCostEntry, JobCostStatus
 from apps.designer.models import BOMHeader, DesignJob
 from apps.nesting.models import DesignPart, NestingWork
-from apps.production.models import DispatchOrder, ManufacturingJob, PackingOrder, ProductionEntry, WorkOrder
-from apps.purchase.models import PurchaseOrder, PurchaseRequisition
-from apps.store.models import GoodsReceiptNote, MaterialIssue, QCInspection
+from apps.production.models import DispatchOrder, ManufacturingJob, PackingOrder, ProductionEntry, ProductionMaterialRequest, WorkOrder
+from apps.purchase.models import PurchaseOrder, PurchaseRequisition, RequestForQuotation
+from apps.store.models import GoodsReceiptNote, MaterialIssue, MaterialReturn, QCInspection, StockLedgerEntry
 
 from .models import ProjectDocument, ProjectPlanningRecordStore, ProjectPlanningStage
 
 DONE = {'approved', 'accepted', 'completed', 'complete', 'closed', 'received', 'released', 'done', 'delivered',
         'dispatched', 'paid', 'released_to_production', 'bom_approved', 'converted', 'won', 'issued', 'passed',
-        'cut', 'fully received', 'fully_received', 'invoiced'}
+        'cut', 'fully received', 'fully_received', 'invoiced', 'fully issued', 'fully_issued'}
 
 
 def s(v):
@@ -60,10 +63,41 @@ def pct(done, total):
     return int(round(100.0 * done / total)) if total else 0
 
 
+def job_variants(*values):
+    """
+    The ways one job number is written across the ERP: "UTF -25-98", "UTF-25-098", "UTF-25-98" are the same job.
+    Returns every spelling of each value (prefix with or without a space, numbers with or without leading zeros).
+    """
+    out = set()
+    for v in values:
+        v = s(v).strip()
+        if not v:
+            continue
+        out.add(v)
+        m = re.fullmatch(r'([A-Za-z]+)\s*-?\s*(\d+)\s*-\s*(\d+)', v)
+        if not m:
+            continue
+        pre, year, no = m.group(1).upper(), m.group(2), str(int(m.group(3)))
+        for sep in ('-', ' -', ' - ', '- '):
+            for n in {no, no.zfill(3)}:
+                out.add(f'{pre}{sep}{year}-{n}')
+    return sorted(out)
+
+
+def pick(d, *keys):
+    """A value from a stored JSON record, written camelCase or snake_case."""
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ''):
+            return d.get(k)
+    return None
+
+
 def build_profile(prj, amounts):
     ids = [x for x in {prj.id, prj.project_number} if x]
     job = prj.job_number or ''
-    for_project = Q(project_id__in=ids) | (Q(job_number=job) if job else Q(pk__in=[]))
+    # every spelling of the job and project number ("UTF -25-98" = "UTF-25-098")
+    jobs = job_variants(job, prj.project_number) if job else job_variants(prj.project_number)
+    for_project = Q(project_id__in=ids) | Q(job_number__in=jobs)
 
     # ---------- SALES: customer PO, sales order, quotation, enquiry, lead ----------
     cpo = CustomerPO.objects.filter(po_number=prj.customer_po_number).first() if prj.customer_po_number else None
@@ -96,7 +130,9 @@ def build_profile(prj, amounts):
                            'value': num(r.get('grandTotal') or r.get('grand_total')) if amounts else 0,
                            'note': s(r.get('changeNote') or r.get('notes') or r.get('remarks'))[:120]} for r in revs if isinstance(r, dict)],
         })
+    source = s(linked.get('source'))
     sales = {
+        'imported': {'source': source, 'row': s(linked.get('sheetRow')), 'jobNo': s(linked.get('sheetJobNo'))} if source else None,
         'lead': {'number': lead.lead_no, 'date': day(lead.created_at), 'source': s(lead.source), 'salesPerson': s(lead.assigned_sales_person_name)} if lead else None,
         'enquiry': {'number': enquiry.enquiry_no, 'date': day(enquiry.enquiry_date or enquiry.created_at), 'requirement': s(enquiry.requirement)[:200],
                     'status': s(enquiry.status)} if enquiry else None,
@@ -110,16 +146,29 @@ def build_profile(prj, amounts):
     }
 
     # ---------- PLANNING ----------
-    stages = list(ProjectPlanningStage.objects.filter(project_id__in=ids).order_by('stage_number'))
     plan = ProjectPlanningRecordStore.objects.filter(project_id__in=ids).first()
+    # the plan made on the Project Planning screen (its tasks), else the older planning stages
+    tasks = [t for t in ((plan.data or {}).get('tasks') or [] if plan else []) if isinstance(t, dict)]
+    if tasks:
+        stages = [{'name': s(pick(t, 'taskName', 'task_name', 'name')), 'department': s(pick(t, 'department')),
+                   'person': ', '.join(s(x) for x in (pick(t, 'assignedPersons', 'assigned_persons') or []) if x),
+                   'status': s(pick(t, 'status') or 'pending'), 'progress': int(num(pick(t, 'progressPercent', 'progress_percent'))),
+                   'start': day(pick(t, 'startDate', 'start_date')), 'end': day(pick(t, 'endDate', 'end_date')),
+                   'stage': s(pick(t, 'stageReached', 'stage_reached')), 'remarks': s(pick(t, 'workDoneDetails', 'remarks'))[:160],
+                   'updated': day(pick(t, 'lastUpdatedDate', 'last_updated_date'))} for t in tasks]
+    else:
+        stages = [{'name': st.name, 'department': st.department, 'person': st.assigned_employee_name, 'status': st.status,
+                   'progress': st.progress, 'start': day(st.start_date), 'end': day(st.end_date), 'stage': '', 'remarks': '', 'updated': ''}
+                  for st in ProjectPlanningStage.objects.filter(project_id__in=ids).order_by('stage_number')]
     planning = {
         'saved': bool(plan or stages),
-        'stages': [{'name': st.name, 'department': st.department, 'person': st.assigned_employee_name, 'status': st.status,
-                    'progress': st.progress, 'start': day(st.start_date), 'end': day(st.end_date)} for st in stages],
+        'number': s(getattr(plan, 'planning_number', '') or getattr(plan, 'id', '')),
+        'updatedBy': s(getattr(plan, 'updated_by', '')), 'updatedAt': day(getattr(plan, 'updated_at', '')),
+        'stages': stages,
     }
 
     # ---------- DESIGN ----------
-    djobs = list(DesignJob.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | (Q(job_number=job) if job else Q(pk__in=[]))))
+    djobs = list(DesignJob.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | Q(job_number__in=jobs)))
     djob_ids = [d.id for d in djobs]
     parts = list(DesignPart.objects.filter(design_job_id__in=djob_ids).prefetch_related('lines__work'))
     part_rows = {'total': len(parts), 'drawingUploaded': 0, 'designPending': 0, 'cut': 0, 'cutting': 0}
@@ -134,7 +183,7 @@ def build_profile(prj, amounts):
             part_rows['cut'] += 1
         elif live:
             part_rows['cutting'] += 1
-    boms = list(BOMHeader.objects.filter(Q(project_id__in=ids) | Q(design_job_id__in=djob_ids) | (Q(job_number=job) if job else Q(pk__in=[]))))
+    boms = list(BOMHeader.objects.filter(Q(project_id__in=ids) | Q(design_job_id__in=djob_ids + jobs) | Q(job_number__in=jobs)))
     design = {
         'jobs': [{'number': d.design_job_number, 'title': s(d.drawing_title), 'designer': s(d.assigned_designer), 'status': s(d.status),
                   'files': len(d.attachments or []) + (1 if d.file_url else 0), 'completed': day(d.completed_date or d.approved_date)} for d in djobs],
@@ -152,30 +201,44 @@ def build_profile(prj, amounts):
     }
 
     # ---------- PURCHASE / STORE ----------
-    prs = list(PurchaseRequisition.objects.filter(for_project))
+    prs = list(PurchaseRequisition.objects.filter(for_project | Q(job_code__in=jobs)))
+    rfqs = list(RequestForQuotation.objects.filter(Q(project_id__in=ids) | Q(pr_id__in=[r.id for r in prs])))
     pos = list(PurchaseOrder.objects.filter(for_project))
     grns = list(GoodsReceiptNote.objects.filter(for_project | Q(po_number__in=[p.po_number for p in pos])))
-    issues = list(MaterialIssue.objects.filter(for_project))
+    issues = list(MaterialIssue.objects.filter(for_project | Q(issue_number__in=jobs)))
+    requests = list(ProductionMaterialRequest.objects.filter(for_project | Q(request_number__in=jobs)))
+    returns = list(MaterialReturn.objects.filter(for_project))
     qcs = list(QCInspection.objects.filter(grn_number__in=[g.grn_number for g in grns])) if grns else []
+    moved = list(StockLedgerEntry.objects.filter(reference_number__in=jobs + [i.issue_number for i in issues] + [r.return_number for r in returns]
+                                                 + [g.grn_number for g in grns]).order_by('date', 'created_at'))
     purchase = {
         'requisitions': [{'number': r.pr_number, 'date': day(r.request_date), 'status': s(r.status), 'items': len(r.items or [])} for r in prs],
+        'rfqs': [{'number': r.rfq_number, 'date': day(r.rfq_date or r.created_at), 'subject': s(r.subject)[:120], 'status': s(r.status),
+                  'suppliers': len([x for x in (r.suppliers or []) if isinstance(x, dict) and (x.get('supplier_name') or x.get('supplierName'))])
+                  or (1 if r.supplier_name else 0)} for r in rfqs],
         'orders': [{'number': p.po_number, 'date': day(p.date), 'supplier': s(p.supplier_name), 'status': s(p.status),
                     'value': num(p.grand_total) if amounts else 0} for p in pos],
     }
     store = {
         'grns': [{'number': g.grn_number, 'date': day(g.grn_date or g.date), 'po': s(g.po_number), 'supplier': s(g.supplier_name),
                   'status': s(g.status), 'qc': s(g.qc_status)} for g in grns],
-        'issues': [{'number': i.issue_number, 'date': day(i.issue_date), 'items': len(i.items or []), 'status': s(i.status)} for i in issues],
+        'issues': [{'number': i.issue_number, 'date': day(i.issue_date), 'items': len(i.items or []), 'status': s(i.status)} for i in issues]
+        + [{'number': r.request_number, 'date': day(r.request_date or r.created_at), 'items': len(r.items or []), 'status': s(r.status)}
+           for r in requests if r.request_number not in {i.issue_number for i in issues}],
+        'returns': [{'number': r.return_number, 'date': day(r.return_date or r.created_at), 'items': len(r.items or []), 'by': s(r.returned_by),
+                     'status': s(r.status)} for r in returns],
+        'moves': [{'date': day(m.date or m.created_at), 'type': s(m.transaction_type), 'ref': s(m.reference_number), 'item': s(m.item_name or m.item_code),
+                   'in': num(m.inward_quantity), 'out': num(m.outward_quantity), 'by': s(m.performed_by)} for m in moved],
         'qc': [{'grn': q.grn_number, 'date': day(q.inspection_date), 'result': s(q.overall_result), 'accepted': num(q.accepted_quantity),
                 'rejected': num(q.rejected_quantity)} for q in qcs],
     }
 
     # ---------- PRODUCTION / DISPATCH ----------
-    mjobs = list(ManufacturingJob.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | (Q(job_number=job) if job else Q(pk__in=[]))))
+    mjobs = list(ManufacturingJob.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | Q(job_number__in=jobs)))
     wos = list(WorkOrder.objects.filter(for_project))
-    entries = list(ProductionEntry.objects.filter(job_number=job)) if job else []
-    packs = list(PackingOrder.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | (Q(job_number=job) if job else Q(pk__in=[]))))
-    dispatches = list(DispatchOrder.objects.filter(job_number=job)) if job else []
+    entries = list(ProductionEntry.objects.filter(job_number__in=jobs))
+    packs = list(PackingOrder.objects.filter(Q(project_id__in=ids) | Q(project_number__in=ids) | Q(job_number__in=jobs)))
+    dispatches = list(DispatchOrder.objects.filter(job_number__in=jobs))
     target = sum(num(w.production_quantity) for w in wos) or num(prj.quantity)
     good = sum(num(e.good_quantity) for e in entries)
     production = {
@@ -211,7 +274,20 @@ def build_profile(prj, amounts):
         or num(getattr(cpo, 'po_value', 0)) or num(getattr(cpo, 'po_amount', 0))
     invoiced = sum(num(i.grand_total) for i in invoices)
     received = sum(r['amount'] for r in receipts)
+    costs = list(JobCostEntry.objects.filter(Q(job_number__in=jobs) | Q(project_id__in=ids)).order_by('entry_date', 'id'))
+    cost_state = JobCostStatus.objects.filter(job_number__in=jobs).first()
+    by_kind = {}
+    for c in costs:
+        if not c.is_estimate:
+            by_kind[c.kind] = by_kind.get(c.kind, 0.0) + num(c.amount)
     accounts = {
+        'jobCost': {
+            'status': s(getattr(cost_state, 'status', '')),
+            'total': sum(by_kind.values()) if amounts else 0,
+            'byKind': [{'kind': k, 'amount': v if amounts else 0} for k, v in sorted(by_kind.items())],
+            'entries': [{'number': c.entry_no, 'date': day(c.entry_date), 'kind': c.kind, 'description': s(c.description)[:120],
+                         'estimate': c.is_estimate, 'amount': num(c.amount) if amounts else 0} for c in costs],
+        },
         'orderValue': order_value if amounts else 0,
         'invoiced': invoiced if amounts else 0,
         'received': received if amounts else 0,
@@ -228,11 +304,13 @@ def build_profile(prj, amounts):
                  for d in ProjectDocument.objects.filter(for_project).order_by('-created_at')]
 
     # ---------- WORK DONE PER DEPARTMENT ----------
-    def stage_pct(*words):
-        hit = [st for st in stages if any(w in (s(st.department) + ' ' + s(st.name)).lower() for w in words)]
+    def plan_tasks(*words):
+        """The plan's tasks of a department: (percent, tasks done, tasks), or None when the plan has none."""
+        hit = [st for st in stages if any(w in (s(st['department']) + ' ' + s(st['name'])).lower() for w in words)]
         if not hit:
             return None
-        return int(round(sum(100 if is_done(st.status) else int(st.progress or 0) for st in hit) / len(hit)))
+        done = sum(1 for st in hit if is_done(st['status']))
+        return int(round(sum(100 if is_done(st['status']) else int(st['progress'] or 0) for st in hit) / len(hit))), done, len(hit)
 
     sales_steps = [bool(quot), bool(cpo), bool(so)]
     design_done = part_rows['drawingUploaded'] if parts else sum(1 for d in djobs if is_done(d.status) or d.completed_date)
@@ -240,35 +318,46 @@ def build_profile(prj, amounts):
     cut_total = len(parts) if parts else nesting['quantity']
     cut_done = part_rows['cut'] if parts else nesting['done']
     po_received_count = sum(1 for p in pos if po_received(p.status))
+    issued = [i for i in issues if is_done(i.status)] + [r for r in requests if is_done(r.status) and r.request_number not in {i.issue_number for i in issues}]
+    issue_total = len(store['issues'])
+    plan_done = sum(1 for st in stages if is_done(st['status']))
     prod_pct = (pct(good, target) if entries and target else 0) or max([m.production_progress or 0 for m in mjobs] or [0]) \
         or pct(sum(1 for w in wos if is_done(w.status)), len(wos))
     departments = [
         {'key': 'sales', 'name': 'Sales / CRM', 'done': sum(sales_steps), 'total': 3, 'note': 'Quotation, customer PO, sales order'},
-        {'key': 'planning', 'name': 'Project planning', 'done': sum(1 for st in stages if is_done(st.status)), 'total': len(stages),
-         'note': f'{sum(1 for st in stages if is_done(st.status))} of {len(stages)} stages complete' if stages else 'Planning not saved yet'},
+        {'key': 'planning', 'name': 'Project planning', 'done': plan_done, 'total': len(stages),
+         'note': f'{plan_done} of {len(stages)} tasks complete' + (f" ({planning['number']})" if planning['number'] else '') if stages
+         else ('Plan saved without tasks' if plan else 'Planning not saved yet')},
         {'key': 'design', 'name': 'Design', 'done': design_done, 'total': design_total,
          'note': (f"{part_rows['drawingUploaded']} of {len(parts)} part drawings uploaded" if parts else f'{design_done} of {len(djobs)} design jobs done')
          + (f", BOM {boms[0].status}" if boms else ', BOM not made')},
         {'key': 'nesting', 'name': 'Nesting / cutting', 'done': cut_done, 'total': cut_total,
          'note': f'{cut_done} of {cut_total} parts cut' if parts else f'{cut_done} of {cut_total} pieces cut'},
         {'key': 'purchase', 'name': 'Purchase', 'done': po_received_count, 'total': len(pos),
-         'note': f'{many(len(prs), "requisition")}, {many(len(pos), "PO")}, {po_received_count} received'},
-        {'key': 'store', 'name': 'Store', 'done': min(len(grns), len(pos)) if pos else 0, 'total': len(pos),
-         'note': f'{len(grns)} GRN, {len(issues)} material issues'},
-        {'key': 'production', 'name': 'Production', 'done': prod_pct, 'total': 100,
+         'note': f'{many(len(prs), "requisition")}, {many(len(rfqs), "RFQ")}, {many(len(pos), "PO")}, {po_received_count} received'},
+        {'key': 'store', 'name': 'Store', 'done': (min(len(grns), len(pos)) if pos else 0) + len(issued), 'total': len(pos) + issue_total,
+         'note': f'{len(grns)} GRN, {many(issue_total, "material issue")} ({len(issued)} issued), {many(len(returns), "return")}'},
+        {'key': 'production', 'name': 'Production', 'done': prod_pct, 'total': 100 if (entries or wos or mjobs) else 0,
          'note': f'{good:g} of {target:g} made' if entries else (f'{len(wos)} work orders' if wos else 'Not started')},
-        {'key': 'dispatch', 'name': 'QC & dispatch', 'done': 1 if any(is_done(d.status) or d.dispatch_date for d in dispatches) else 0, 'total': 1,
+        {'key': 'dispatch', 'name': 'QC & dispatch', 'done': 1 if any(is_done(d.status) or d.dispatch_date for d in dispatches) else 0,
+         'total': 1 if (packs or dispatches) else 0,
          'note': f'{len(packs)} packing, {len(dispatches)} dispatch' if (packs or dispatches) else 'Not dispatched'},
         {'key': 'accounts', 'name': 'Accounts / payment', 'done': accounts['receivedPercent'], 'total': 100,
          'note': f'{many(len(invoices), "invoice")}, {many(len(receipts), "payment")}'},
     ]
+    words = {'sales': ('sales',), 'design': ('design', 'drawing'), 'nesting': ('cut', 'nesting', 'laser', 'plasma'),
+             'purchase': ('purchase',), 'store': ('store',), 'production': ('production', 'fabricat', 'weld', 'assembl', 'paint', 'machin', 'roll'),
+             'dispatch': ('dispatch', 'qc', 'quality', 'inspection', 'pack'), 'accounts': ('account', 'payment', 'invoice'), 'planning': ('plan',)}
     for d in departments:
         d['percent'] = pct(d['done'], d['total'])
-        # a department with nothing to count yet falls back to its planning stage
-        if not d['total']:
-            sp = stage_pct({'sales': 'sales', 'design': 'design', 'nesting': 'cut', 'purchase': 'purchase', 'store': 'store',
-                            'production': 'production', 'dispatch': 'dispatch', 'accounts': 'account', 'planning': 'plan'}[d['key']])
-            d['percent'] = sp or 0
+        d['fromPlan'] = False
+        # a department with nothing of its own in the ERP yet shows the progress of its tasks in the project plan
+        if not d['total'] and d['key'] != 'planning':
+            got = plan_tasks(*words[d['key']])
+            if got:
+                d['percent'], done, n = got
+                d['note'] = f'{done} of {n} task{"" if n == 1 else "s"} complete in the project plan'
+                d['fromPlan'] = True
     overall = int(round(sum(d['percent'] for d in departments) / len(departments)))
 
     # ---------- JOURNEY: each step with its date ----------
@@ -284,16 +373,19 @@ def build_profile(prj, amounts):
         step('po', 'Customer PO received', 'Sales', bool(cpo), day(getattr(cpo, 'po_date', '')), getattr(cpo, 'po_number', '')),
         step('so', 'Sales order', 'Sales', bool(so), day(getattr(so, 'order_date', '')), getattr(so, 'sales_order_number', '')),
         step('project', 'Project created', 'Projects', True, day(prj.created_at or prj.start_date), prj.project_number),
-        step('planning', 'Planning', 'Projects', bool(stages) and all(is_done(st.status) for st in stages),
-             day(getattr(plan, 'updated_at', '')), '', planning and departments[1]['note'], active=bool(stages)),
+        step('planning', 'Planning', 'Projects', bool(stages) and all(is_done(st['status']) for st in stages),
+             day(getattr(plan, 'updated_at', '')), planning['number'], departments[1]['note'], active=bool(stages or plan)),
         step('design', 'Design', 'Design', design_total > 0 and design_done >= design_total, '', '', departments[2]['note'], active=design_total > 0),
         step('bom', 'BOM', 'Design', any(is_done(b.status) for b in boms), day(getattr(boms[0], 'release_date', '')) if boms else '',
              boms[0].bom_number if boms else '', s(boms[0].status) if boms else '', active=bool(boms)),
-        step('purchase', 'Purchase', 'Purchase', bool(pos) and po_received_count >= len(pos), '', '', departments[4]['note'], active=bool(prs or pos)),
+        step('purchase', 'Purchase', 'Purchase', bool(pos) and po_received_count >= len(pos), '', '', departments[4]['note'], active=bool(prs or rfqs or pos)),
+        step('store', 'Material issued', 'Store', bool(issued) and len(issued) >= issue_total, store['issues'][0]['date'] if store['issues'] else '',
+             store['issues'][0]['number'] if store['issues'] else '', departments[5]['note'], active=bool(store['issues'] or grns)),
         step('cutting', 'Nesting / cutting', 'Nesting', cut_total > 0 and cut_done >= cut_total, '', '', departments[3]['note'], active=bool(works)),
-        step('production', 'Production', 'Production', prod_pct >= 100, '', '', departments[6]['note'], active=bool(wos or entries or mjobs)),
-        step('dispatch', 'Dispatch', 'Dispatch', departments[7]['done'] == 1, day(dispatches[0].dispatch_date) if dispatches else '',
-             dispatches[0].dispatch_number if dispatches else '', active=bool(packs)),
+        step('production', 'Production', 'Production', departments[6]['percent'] >= 100, '', '', departments[6]['note'],
+             active=bool(wos or entries or mjobs) or departments[6]['percent'] > 0),
+        step('dispatch', 'QC & dispatch', 'Dispatch', departments[7]['percent'] >= 100, day(dispatches[0].dispatch_date) if dispatches else '',
+             dispatches[0].dispatch_number if dispatches else '', departments[7]['note'], active=bool(packs) or departments[7]['percent'] > 0),
         step('invoice', 'Invoice', 'Accounts', bool(invoices), day(invoices[0].invoice_date) if invoices else '', invoices[0].invoice_number if invoices else ''),
         step('payment', 'Payment', 'Accounts', accounts['receivedPercent'] >= 100, receipts[-1]['date'] if receipts else '', '',
              f"{accounts['receivedPercent']}% received", active=bool(receipts)),
@@ -304,22 +396,23 @@ def build_profile(prj, amounts):
     def need(cond, name, dept, note=''):
         if cond:
             pending.append({'name': name, 'department': dept, 'note': note})
-    need(not quot, 'Quotation', 'Sales', 'No quotation is linked to this project')
+    old = ' (old project imported from the job list)' if source else ''
+    need(not quot, 'Quotation', 'Sales', 'No quotation is linked to this project' + old)
     need(not cpo, 'Customer PO', 'Sales', 'No customer PO is linked')
     need(bool(cpo) and not sales['customerPo']['hasDocument'], 'Customer PO copy', 'Sales', 'The PO document is not attached')
     need(not so, 'Sales order', 'Sales')
-    need(not stages, 'Project planning', 'Projects', 'Planning is not saved')
+    need(not stages and not plan, 'Project planning', 'Projects', 'Planning is not saved')
     need(not djobs, 'Design job', 'Design')
     need(part_rows['designPending'] > 0, f"{part_rows['designPending']} part drawings", 'Design', 'Listed parts without a drawing')
     need(bool(djobs) and not boms, 'BOM', 'Design')
     need(bool(boms) and not any(is_done(b.status) for b in boms), 'BOM approval', 'Design')
     need(bool(boms) and not prs, 'Purchase requisition', 'Purchase', 'BOM made but no material requested')
-    need(bool(prs) and not pos, 'Purchase order', 'Purchase', 'Requisition raised but no PO placed')
+    need(bool(prs) and not pos, 'Purchase order', 'Purchase', 'Requisition raised but no PO placed' + (' (RFQ sent)' if rfqs else ''))
     open_pos = [p.po_number for p in pos if not po_received(p.status) and p.po_number not in {g.po_number for g in grns}]
     need(bool(open_pos), f'GRN for {len(open_pos)} PO', 'Store', ', '.join(open_pos[:5]))
-    need(bool(pos or boms) and not issues, 'Material issue', 'Store', 'No material issued to the job')
-    need(not wos and not mjobs, 'Work order', 'Production')
-    need(not packs and not dispatches, 'Packing / dispatch', 'Dispatch')
+    need(bool(pos or boms) and not issue_total, 'Material issue', 'Store', 'No material issued to the job')
+    need(not wos and not mjobs and not departments[6]['percent'], 'Work order', 'Production')
+    need(not packs and not dispatches and departments[7]['percent'] < 100, 'Packing / dispatch', 'Dispatch')
     need(not invoices, 'Invoice', 'Accounts')
     need(bool(invoices or order_value) and accounts['receivedPercent'] < 100, 'Payment', 'Accounts',
          f"{100 - accounts['receivedPercent']}% still to be received")
@@ -329,15 +422,27 @@ def build_profile(prj, amounts):
         getattr(quot, 'id', ''), getattr(quot, 'quotation_number', ''), getattr(cpo, 'id', ''), getattr(cpo, 'po_number', ''),
         getattr(so, 'id', ''), getattr(so, 'sales_order_number', ''), getattr(enquiry, 'id', ''), getattr(lead, 'id', '')] if x}
     refs |= set(djob_ids) | {b.bom_number for b in boms} | {r.pr_number for r in prs} | {p.po_number for p in pos} \
-        | {g.grn_number for g in grns} | {i.issue_number for i in issues} | set(inv_nos) | {w.number for w in works}
+        | {g.grn_number for g in grns} | {i.issue_number for i in issues} | set(inv_nos) | {w.number for w in works} | set(jobs) \
+        | {r.rfq_number for r in rfqs} | {r.return_number for r in returns} | {r.request_number for r in requests}
     refs.discard('')
     text_q = Q()
-    for r in [prj.project_number, job]:
-        if r:
-            text_q |= Q(notes__icontains=r)
-    logs = AuditLog.objects.filter(Q(record_id__in=list(refs)) | text_q).order_by('-timestamp')[:300]
+    for r in jobs:
+        text_q |= Q(notes__icontains=r)
+    # "UTF-25-098" must not also find "UTF-25-0980"
+    mentions = re.compile('(?:' + '|'.join(re.escape(r) for r in jobs) + r')(?!\d)', re.I) if jobs else None
+    names = lambda text: bool(mentions and mentions.search(s(text)))
+    logs = [a for a in AuditLog.objects.filter(Q(record_id__in=list(refs)) | text_q).order_by('-timestamp')[:300]
+            if a.record_id in refs or names(a.notes)]
     history = [{'when': s(a.timestamp)[:16].replace('T', ' '), 'who': s(a.user_name), 'action': s(a.action), 'module': s(a.module),
                 'page': s(a.page), 'record': s(a.record_id), 'note': s(a.notes)[:240]} for a in logs]
+    # what the departments were told about this project (uploads, approvals, cutting, issues…)
+    told = Q()
+    for r in jobs:
+        told |= Q(title__icontains=r) | Q(message__icontains=r)
+    for n in [n for n in Notification.objects.filter(told).order_by('-timestamp')[:200] if names(n.title) or names(n.message)]:
+        history.append({'when': s(n.timestamp)[:16].replace('T', ' '), 'who': '', 'action': s(n.title)[:80], 'module': s(n.department),
+                        'page': s(n.link_url), 'record': '', 'note': s(n.message)[:240]})
+    history.sort(key=lambda h: h['when'], reverse=True)
 
     return {
         'project': {
