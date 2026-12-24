@@ -1,3 +1,5 @@
+from django.db.models.functions import Lower
+from apps.core.rbac_permissions import is_admin, compute_effective_permissions
 from apps.core.softdelete import SoftDeleteViewSetMixin
 from datetime import datetime
 from rest_framework import viewsets, permissions, status
@@ -191,6 +193,130 @@ class AuditLogViewSet(viewsets.ModelViewSet):
         return qs
 
 
+NOTIFICATION_DEPT_TO_MODULE = {
+    'crm': 'crm',
+    'sales': 'crm',
+    'project': 'projects',
+    'projects': 'projects',
+    'planning': 'projects',
+    'design': 'designer',
+    'designer': 'designer',
+    'engineering': 'designer',
+    'cad': 'designer',
+    'bom': 'designer',
+    'nesting': 'nesting',
+    'purchase': 'purchase',
+    'rfq': 'purchase',
+    'procurement': 'purchase',
+    'store': 'store',
+    'inventory': 'store',
+    'warehouse': 'store',
+    'production': 'production',
+    'shopfloor': 'production',
+    'dispatch': 'production',
+    'quality': 'production',
+    'qc': 'production',
+    'maintenance': 'maintenance',
+    'service': 'maintenance',
+    'accounts': 'accounting',
+    'accounting': 'accounting',
+    'finance': 'accounting',
+    'hr': 'hr',
+    'payroll': 'hr',
+    'integration': 'integration',
+    'testing': 'testing',
+    'management': 'settings',
+    'admin': 'settings',
+    'foundation': 'settings',
+    'settings': 'settings',
+}
+
+NOTIFICATION_MODULE_ALIASES = {
+    'sales': 'crm',
+    'project': 'projects',
+    'planning': 'projects',
+    'design': 'designer',
+    'engineering': 'designer',
+    'cad': 'designer',
+    'bom': 'designer',
+    'rfq': 'purchase',
+    'procurement': 'purchase',
+    'inventory': 'store',
+    'warehouse': 'store',
+    'shopfloor': 'production',
+    'dispatch': 'production',
+    'quality': 'production',
+    'qc': 'production',
+    'service': 'maintenance',
+    'accounts': 'accounting',
+    'finance': 'accounting',
+    'payroll': 'hr',
+    'foundation': 'settings',
+    'admin': 'settings',
+    'management': 'settings',
+}
+
+NOTIFICATION_LINK_PREFIX_TO_MODULE = (
+    ('/crm', 'crm'),
+    ('/projects', 'projects'),
+    ('/designer', 'designer'),
+    ('/design', 'designer'),
+    ('/nesting', 'nesting'),
+    ('/purchase', 'purchase'),
+    ('/store', 'store'),
+    ('/production', 'production'),
+    ('/quality', 'production'),
+    ('/maintenance', 'maintenance'),
+    ('/accounting', 'accounting'),
+    ('/hr', 'hr'),
+    ('/integration', 'integration'),
+    ('/testing', 'testing'),
+    ('/users', 'settings'),
+    ('/roles', 'settings'),
+    ('/permissions', 'settings'),
+    ('/departments', 'settings'),
+    ('/settings', 'settings'),
+)
+
+
+def _normalize_module(mod):
+    clean = str(mod or '').strip().lower()
+    return NOTIFICATION_MODULE_ALIASES.get(clean, clean)
+
+
+def _user_allowed_notification_modules(user):
+    cp = getattr(user, 'custom_permissions', None)
+    pages = cp.get('pages') if isinstance(cp, dict) else None
+    if isinstance(pages, dict):
+        mods = set()
+        for key, acts in pages.items():
+            if isinstance(acts, (list, tuple, set)) and 'view' in acts and '.' in str(key):
+                mods.add(_normalize_module(str(key).split('.', 1)[0]))
+        return mods
+
+    eff = compute_effective_permissions(user)
+    mods = {_normalize_module(m) for m in (eff.get('allowed_modules') or [])}
+    if 'all' in mods:
+        return set(NOTIFICATION_DEPT_TO_MODULE.values())
+    if not mods:
+        dept = getattr(user, 'department', None)
+        dept_text = f"{getattr(dept, 'code', '')} {getattr(dept, 'name', '')}".lower()
+        for alias, mod in NOTIFICATION_DEPT_TO_MODULE.items():
+            if alias in dept_text:
+                mods.add(mod)
+    return mods
+
+
+def _link_module(link_url):
+    path = str(link_url or '').strip().split('?', 1)[0].split('#', 1)[0].lower()
+    if not path.startswith('/'):
+        return None
+    for prefix, mod in NOTIFICATION_LINK_PREFIX_TO_MODULE:
+        if path == prefix or path.startswith(prefix + '/'):
+            return mod
+    return None
+
+
 class NotificationViewSet(viewsets.ModelViewSet):
     queryset = Notification.objects.all().order_by('-timestamp')
     serializer_class = NotificationSerializer
@@ -198,6 +324,23 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
+        user = self.request.user
+        if not is_admin(user):
+            allowed_mods = _user_allowed_notification_modules(user)
+            allowed_depts = {'all', ''}
+            for dept_alias, mod in NOTIFICATION_DEPT_TO_MODULE.items():
+                if mod in allowed_mods and mod != 'settings':
+                    allowed_depts.add(dept_alias)
+            qs = qs.annotate(dept_low=Lower('department')).filter(dept_low__in=allowed_depts)
+            # For global ('all' / '') notices, hide ones whose link targets a restricted module.
+            blocked_ids = []
+            for nid, link in qs.filter(dept_low__in=['all', '']).values_list('id', 'link_url'):
+                link_mod = _link_module(link)
+                if link_mod and link_mod not in allowed_mods:
+                    blocked_ids.append(nid)
+            if blocked_ids:
+                qs = qs.exclude(id__in=blocked_ids)
+
         dept = self.request.query_params.get('department')
         unread_only = self.request.query_params.get('unread')
         if dept and dept != 'all':
@@ -205,6 +348,14 @@ class NotificationViewSet(viewsets.ModelViewSet):
         if unread_only == 'true':
             qs = qs.filter(is_read=False)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        if not is_admin(request.user):
+            return Response(
+                {'error': 'Only admins can delete notifications.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'], url_path='mark-read')
     def mark_read(self, request, pk=None):
@@ -215,7 +366,9 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='mark-all-read')
     def mark_all_read(self, request):
-        Notification.objects.filter(is_read=False).update(is_read=True)
+        ids = list(self.get_queryset().filter(is_read=False).values_list('id', flat=True))
+        if ids:
+            Notification.objects.filter(id__in=ids).update(is_read=True)
         return Response({'success': True, 'message': 'All notifications marked as read'})
 
 
