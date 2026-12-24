@@ -193,7 +193,10 @@ class UserSerializer(serializers.ModelSerializer):
                 role_name = 'Admin (Family Member)'
         elif role_type == 'department_manager' or 'manager' in role_lower or 'manager' in designation or 'director' in designation or 'head' in designation:
             role_type = 'department_manager'
-            if not role_name:
+            dept_lower = (instance.department_name or (instance.department.name if instance.department else '') or '').lower()
+            is_crm_role = any(w in role_lower for w in ('crm', 'sales'))
+            is_crm_dept_or_desig = any(w in dept_lower or w in designation for w in ('crm', 'sales'))
+            if not role_name or (is_crm_role and not is_crm_dept_or_desig):
                 role_name = instance.designation or 'Department Manager'
         else:
             if not role_name:
