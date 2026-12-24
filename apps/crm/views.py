@@ -2412,6 +2412,21 @@ class CustomerPOViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         data = request.data.copy()
+        quo_id = data.get('quotation_id') or data.get('quotationId')
+        if quo_id:
+            quo = Quotation.objects.filter(Q(id=quo_id) | Q(quotation_number=quo_id)).first()
+            if quo:
+                quo_rev = find_revision(quo)
+                quo_status = (quo.status or '').lower()
+                rev_status = str((quo_rev or {}).get('status') or '').lower()
+                if quo_status == 'rejected' or rev_status == 'rejected':
+                    return Response(
+                        {'error': 'Cannot create a Customer PO for a rejected quotation.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if quo_status not in ('approved', 'sent', 'accepted') and not approval_of(quo, quo_rev):
+                    return Response({'error': NOT_APPROVED}, status=status.HTTP_400_BAD_REQUEST)
+
         po_num = data.get('po_number') or data.get('poNumber')
         cpo_id = data.get('id') or data.get('internal_cpo_no') or data.get('internalCpoNo')
         

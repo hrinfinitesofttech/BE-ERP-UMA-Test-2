@@ -183,13 +183,13 @@ class UserSerializer(serializers.ModelSerializer):
         role_lower = role_name.lower()
         username = (instance.username or '').lower()
 
-        if instance.is_superuser or 'super admin' in role_lower or username in ['admin', 'rajesh.admin']:
+        if instance.is_superuser or role_type == 'super_admin' or 'super admin' in role_lower or username in ['admin', 'rajesh.admin']:
             role_type = 'super_admin'
-            if not role_name:
+            if not role_name or 'admin' not in role_lower:
                 role_name = 'Super Admin'
-        elif instance.is_family_member or 'admin' in role_lower or username == 'ketan.admin':
+        elif instance.is_family_member or role_type == 'admin' or 'admin' in role_lower or username == 'ketan.admin':
             role_type = 'admin'
-            if not role_name:
+            if not role_name or not any(w in role_lower for w in ('admin', 'director', 'owner')):
                 role_name = 'Admin (Family Member)'
         elif role_type == 'department_manager' or 'manager' in role_lower or 'manager' in designation or 'director' in designation or 'head' in designation:
             role_type = 'department_manager'

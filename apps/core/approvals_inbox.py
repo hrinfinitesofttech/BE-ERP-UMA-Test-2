@@ -161,6 +161,127 @@ def design(user):
                    f'/design-jobs/{j.pk}/approve/', f'/design-jobs/{j.pk}/reject/')
 
 
+def history_item(kind, label, obj, ref, title, detail, by, at, decision, reason='', open_url=''):
+    return {
+        'key': f'{kind}-{obj.pk}-{decision.lower()}',
+        'type': kind,
+        'label': label,
+        'ref': str(ref or ''),
+        'title': str(title or ''),
+        'detail': str(detail or ''),
+        'requested_by': str(by or ''),
+        'date': str(at or '')[:10],
+        'status': decision,  # 'Approved' | 'Rejected'
+        'reason': str(reason or ''),
+        'open_url': open_url,
+    }
+
+
+def history_quotations(user):
+    from apps.crm.quotation_approval import can_approve
+    default = can_approve(user)
+    decided = ['approved', 'rejected', 'sent', 'accepted']
+    for q in model('crm.Quotation').objects.filter(status__in=decided).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(q.sales_person_id, q.sales_person_name), default):
+            continue
+        is_rej = (q.status or '').lower() == 'rejected'
+        decision = 'Rejected' if is_rej else 'Approved'
+        reason = q.rejection_reason if is_rej else ''
+        at = getattr(q, 'approved_at', None) or getattr(q, 'updated_at', None) or q.date
+        yield history_item('quotation', 'Quotation', q, q.quotation_number, q.customer_name,
+                           f'₹ {q.grand_total or q.total_amount:,.0f}', q.sales_person_name, at,
+                           decision, reason, f'/crm/quotations/{q.pk}')
+
+
+def history_nesting(user):
+    from apps.nesting.views import can_approve
+    default = can_approve(user)
+    for w in model('nesting.NestingWork').objects.filter(status__in=['accepted', 'rejected', 'cutting', 'done']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(w.requested_by_id, w.requested_by), default):
+            continue
+        is_rej = w.status == 'rejected'
+        decision = 'Rejected' if is_rej else 'Approved'
+        reason = getattr(w, 'reject_reason', '') if is_rej else ''
+        at = getattr(w, 'decided_at', None) or getattr(w, 'updated_at', None) or w.requested_at
+        yield history_item('nesting', 'Nesting Cutting', w, w.number, f'{w.task_name} × {w.quantity}',
+                           w.project_name or w.customer_name, w.requested_by, at, decision, reason,
+                           f'/nesting/cutting?check={w.pk}')
+
+
+def history_purchase(user):
+    manager = is_department_manager(user)
+    department = (getattr(user, 'department_name', '') or '').lower()
+    req_ok = manager and (is_admin(user) or any(w in department for w in ('purchase', 'store', 'production')))
+    for r in model('purchase.PurchaseRequisition').objects.filter(status__in=['approved', 'rejected']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(r.requested_by), req_ok):
+            continue
+        is_rej = (r.status or '').lower() == 'rejected'
+        reason = getattr(r, 'rejection_reason', '') or getattr(r, 'remarks', '') if is_rej else ''
+        yield history_item('purchase-requisition', 'Purchase Requisition', r, r.pr_number,
+                           f'{r.department} — {r.job_number or r.pr_number}',
+                           f'Estimated ₹ {r.total_estimated_cost:,.0f}', r.requested_by,
+                           getattr(r, 'updated_at', None) or r.request_date,
+                           'Rejected' if is_rej else 'Approved', reason)
+    po_ok = manager and (is_admin(user) or 'purchase' in department)
+    for o in model('purchase.PurchaseOrder').objects.filter(status__in=['approved', 'rejected']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(o.prepared_by), po_ok):
+            continue
+        is_rej = (o.status or '').lower() == 'rejected'
+        reason = getattr(o, 'rejection_reason', '') or getattr(o, 'remarks', '') if is_rej else ''
+        yield history_item('purchase-order', 'Purchase Order', o, o.po_number, o.supplier_name,
+                           f'Job {o.job_number or "-"}', o.prepared_by,
+                           getattr(o, 'updated_at', None) or o.date,
+                           'Rejected' if is_rej else 'Approved', reason)
+
+
+def history_attendance(user):
+    admin = is_admin(user)
+    manager = is_department_manager(user)
+    leaves = manager or getattr(user, 'can_approve_leaves', False)
+    attendance = manager or getattr(user, 'can_manage_attendance', False)
+    if not (admin or leaves or attendance or routed_ids(user)):
+        return
+    team = set() if admin else set(team_ids(user))
+    sources = [
+        (leaves, 'hr.LeaveRequest', 'leave', 'Leave', 'leave_number', lambda r: f'{r.leave_name}: {r.number_of_days} day(s)'),
+        (manager, 'hr.WFHRequest', 'wfh', 'Work From Home', 'wfh_number', lambda r: f'{r.number_of_days} day(s)'),
+        (attendance, 'hr.MissedPunchRequest', 'missed-punch', 'Missed Punch', 'request_number', lambda r: f'Punch for {r.date}'),
+        (attendance, 'hr.AttendanceRegularization', 'regularization', 'Attendance Correction', 'regularization_no', lambda r: f'{r.date}: {r.original_status} → {r.requested_status}'),
+        (attendance, 'hr.OvertimeRecord', 'overtime', 'Overtime', 'overtime_no', lambda r: f'{r.overtime_hours} hour(s) on {r.date}'),
+        (attendance, 'hr.EarlyCheckoutRequest', 'early-checkout', 'Early Checkout', 'request_number', lambda r: f'Early checkout on {r.date}'),
+    ]
+    for allowed, label, kind, name, ref, describe in sources:
+        try:
+            rows = model(label).objects.filter(status__in=['Approved', 'Rejected', 'approved', 'rejected']).order_by('-pk')[:LIMIT]
+            for r in rows:
+                default = admin or (allowed and str(r.employee_id) in team)
+                if not may_decide(user, find_user(r.employee_id), default):
+                    continue
+                is_rej = str(r.status or '').lower() == 'rejected'
+                reason = (getattr(r, 'manager_remarks', '') or getattr(r, 'admin_remarks', '') or getattr(r, 'rejection_reason', '') or '') if is_rej else ''
+                at = getattr(r, 'updated_at', None) or getattr(r, 'created_at', None) or getattr(r, 'date', None) or getattr(r, 'from_date', None)
+                yield history_item(kind, name, r, getattr(r, ref), f'{r.employee_name} — {describe(r)}',
+                                   getattr(r, 'reason', ''), r.employee_name, at,
+                                   'Rejected' if is_rej else 'Approved', reason)
+        except Exception:
+            log.exception('approvals history: %s', label)
+
+
+def history_design(user):
+    department = (getattr(user, 'department_name', '') or '').lower()
+    default = is_admin(user) or (is_department_manager(user) and 'design' in department)
+    for j in model('designer.DesignJob').objects.filter(status__in=['approved', 'released_to_production', 'rejected']).order_by('-pk')[:LIMIT]:
+        if not mine(user, find_user(j.assigned_designer), default):
+            continue
+        is_rej = (j.status or '').lower() == 'rejected'
+        number = getattr(j, 'design_job_number', '') or j.pk
+        reason = getattr(j, 'rejection_reason', '') or '' if is_rej else ''
+        yield history_item('design', 'Design Approval', j, number, getattr(j, 'product_name', '') or number,
+                           getattr(j, 'job_number', ''), j.assigned_designer,
+                           getattr(j, 'updated_at', None) or getattr(j, 'due_date', ''),
+                           'Rejected' if is_rej else 'Approved', reason)
+
+
 def approval_center(user):
     for a in model('integration.ApprovalItem').objects.filter(status__iexact='Pending').order_by('-pk')[:LIMIT]:
         if not mine(user, find_user(a.requester_name), is_admin(user)):
@@ -180,6 +301,13 @@ class ApprovalsInbox(APIView):
                 found.extend(source(user))
             except Exception:
                 log.exception('approvals inbox: %s', source.__name__)
+        history = []
+        for source in (history_quotations, history_nesting, history_purchase, history_attendance, history_design):
+            try:
+                history.extend(source(user))
+            except Exception:
+                log.exception('approvals history: %s', source.__name__)
+        history.sort(key=lambda h: str(h.get('date') or ''), reverse=True)
         approver = bool(is_department_manager(user) or getattr(user, 'can_approve_leaves', False)
                         or getattr(user, 'can_manage_attendance', False) or routed_ids(user))
-        return Response({'is_approver': approver or bool(found), 'items': found})
+        return Response({'is_approver': approver or bool(found), 'items': found, 'history': history[:100]})
