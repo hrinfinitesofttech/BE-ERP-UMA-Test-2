@@ -86,9 +86,12 @@ def attendance_requests(user):
 
 
 def nesting(user):
-    from apps.nesting.views import can_approve
+    from apps.nesting.views import can_approve, is_self_request
     default = can_approve(user)
     for w in model('nesting.NestingWork').objects.filter(status='requested')[:LIMIT]:
+        # Maker-checker: nobody approves their own cutting work (even admins).
+        if is_self_request(user, w):
+            continue
         if not mine(user, find_user(w.requested_by_id, w.requested_by), default):
             continue
         plates = ', '.join(f'{u.sheet.sheet_no} {u.sheet.material} {u.sheet.thickness_mm:g}mm × {u.quantity - u.returned_qty}'

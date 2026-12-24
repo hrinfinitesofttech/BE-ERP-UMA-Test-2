@@ -132,20 +132,43 @@ def run_row(r):
             'ended_at': r.ended_at, 'ended_by': r.ended_by, 'cut_qty': r.cut_qty, 'seconds': r.seconds}
 
 
-def work_row(w):
+def is_self_request(user, work):
+    """Maker-checker rule: the person who created a cutting work cannot approve or reject it."""
+    if work.requested_by_id and str(work.requested_by_id) == str(user.id):
+        return True
+    if not work.requested_by_id and work.requested_by and same_party(work.requested_by, name_of(user)):
+        return True
+    return False
+
+
+def work_row(w, job_files_map=None):
     runs = list(w.runs.all())
     running = open_run(w)
+    lines = [line_row(l) for l in w.lines.all()]
+    drawing_files = []
+    if w.design_part and w.design_part.file_url:
+        drawing_files = [{'name': w.design_part.file_name or w.design_part.part_no, 'url': w.design_part.file_url}]
+    elif lines:
+        drawing_files = [{'name': l['file_name'] or l['part_no'], 'url': l['file_url']} for l in lines if l.get('file_url')]
+    elif w.design_job_id:
+        if job_files_map is not None:
+            drawing_files = job_files_map.get(w.design_job_id, [])
+        else:
+            job = DesignJob.objects.filter(pk=w.design_job_id).first()
+            drawing_files = design_files(job) if job else []
+    source = 'part' if (w.design_part_id or lines) else ('external' if w.project_type == 'external' else 'manual_internal')
     return {
         'id': w.id, 'number': w.number, 'project_type': w.project_type, 'project_id': w.project_id,
         'design_job_id': w.design_job_id, 'design_part_id': w.design_part_id,
         'part_no': w.design_part.part_no if w.design_part else '', 'project_name': w.project_name, 'customer_name': w.customer_name, 'task_name': w.task_name,
         'quantity': w.quantity, 'done_qty': w.done_qty, 'material_note': w.material_note,
         'required_date': w.required_date, 'remarks': w.remarks, 'status': w.status,
-        'requested_by': w.requested_by, 'requested_at': w.requested_at, 'decided_by': w.decided_by,
+        'requested_by': w.requested_by, 'requested_by_id': w.requested_by_id, 'requested_at': w.requested_at, 'decided_by': w.decided_by,
         'decided_at': w.decided_at, 'reject_reason': w.reject_reason, 'done_by': w.done_by, 'done_at': w.done_at,
         'checked_by': w.checked_by, 'checked_at': w.checked_at,
+        'source': source, 'has_drawing': bool(drawing_files), 'drawing_files': drawing_files,
         'uses': [use_row(u) for u in w.uses.all()],
-        'lines': [line_row(l) for l in w.lines.all()],
+        'lines': lines,
         'runs': [run_row(r) for r in runs],
         'running_since': running.started_at if running else None,
         'cut_seconds': sum(r.seconds for r in runs if r.ended_at),
@@ -372,13 +395,21 @@ class Works(Base):
     def get(self, request):
         user = request.user
         default = can_approve(user)
+        all_works = list(works())
+        job_ids = {w.design_job_id for w in all_works if w.design_job_id and not w.design_part_id}
+        job_files_map = {
+            j.id: design_files(j)
+            for j in DesignJob.objects.filter(pk__in=job_ids)
+        } if job_ids else {}
         items = []
-        for w in works():
-            row = work_row(w)
+        for w in all_works:
+            row = work_row(w, job_files_map=job_files_map)
             if w.status == NestingWork.REQUESTED:
                 requester = find_user(w.requested_by_id, w.requested_by)
                 approver = approver_of(requester)
-                row['can_decide'] = may_decide(user, requester, default)
+                self_req = is_self_request(user, w)
+                row['is_self_request'] = self_req
+                row['can_decide'] = False if self_req else may_decide(user, requester, default)
                 row['approver_name'] = name_of(approver) if approver else ''
             items.append(row)
         mine = approver_of(user)
@@ -551,6 +582,8 @@ class WorkAction(Base):
             work.status, work.decided_by, work.decided_at = NestingWork.PLANNING, '', None
 
         elif action in ('accept', 'reject'):
+            if is_self_request(user, work):
+                raise Refused('You cannot approve or reject a cutting work you created yourself. Ask another approver.', 403)
             requester = find_user(work.requested_by_id, work.requested_by)
             if not may_decide(user, requester, can_approve(user)):
                 approver = approver_of(requester)
@@ -558,11 +591,19 @@ class WorkAction(Base):
                               else 'Only the admin or the Head of Project Management can accept or reject.', 403)
             if work.status != NestingWork.REQUESTED:
                 raise Refused('This work is not waiting for approval any more.')
-            if action == 'accept' and work.lines.exists():
-                # the approver looks at each part's drawing and images before the plate is cut
+            if action == 'accept':
+                if work.project_type == 'internal' and not work.lines.exists() and not work.design_part_id:
+                    job = DesignJob.objects.filter(pk=work.design_job_id).first() if work.design_job_id else None
+                    if not (job and design_files(job)):
+                        raise Refused('Upload a drawing on the design job (or cut the uploaded parts from the Projects tab) before approving this internal cutting work.')
                 if pick(d, 'checked', 'drawings_checked', 'drawingsChecked') is not True:
-                    raise Refused('Open the drawings and images of the parts, check them and tick "Drawings checked".')
+                    raise Refused('Open the drawings / job specifications, check them and tick the confirmation box before approving.')
+                approval_remarks = text(d, 'remarks', 'approval_remarks', 'approvalRemarks', 'notes', limit=500)
+                if len(approval_remarks) < 3:
+                    raise Refused('Write approval remarks (at least 3 characters) before approving.')
                 work.checked_by, work.checked_at = who, timezone.now()
+                stamp = f'[Approved by {who}: {approval_remarks}]'
+                work.remarks = f'{work.remarks}\n{stamp}'.strip() if work.remarks else stamp
             work.status = NestingWork.ACCEPTED if action == 'accept' else NestingWork.REJECTED
             work.decided_by, work.decided_at = who, timezone.now()
             if action == 'reject':
