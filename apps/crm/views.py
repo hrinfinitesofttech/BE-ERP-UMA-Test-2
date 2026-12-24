@@ -548,11 +548,33 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         self.perform_destroy(instance)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+    def _next_free_lead_code(self):
+        import re
+        num_setting = NumberingSetting.objects.filter(doc_type='lead').first()
+        if num_setting:
+            code = num_setting.generate_next_number(increment=True)
+            while Lead.all_objects.filter(Q(id=code) | Q(lead_no=code)).exists():
+                code = num_setting.generate_next_number(increment=True)
+            return code
+        all_ids = list(Lead.all_objects.values_list('id', flat=True)) + list(Lead.all_objects.values_list('lead_no', flat=True))
+        max_num = 0
+        for lid in all_ids:
+            m = re.search(r'(\d+)$', str(lid))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        num = max(max_num + 1, Lead.all_objects.count() + 1)
+        code = f"LEAD-2026-{num:04d}"
+        while Lead.all_objects.filter(Q(id=code) | Q(lead_no=code)).exists():
+            num += 1
+            code = f"LEAD-2026-{num:04d}"
+        return code
+
     def create(self, request, *args, **kwargs):
         import threading
+        from django.db import IntegrityError, transaction
         if not hasattr(self.__class__, '_create_lock'):
             self.__class__._create_lock = threading.Lock()
-            
+
         with self.__class__._create_lock:
             data = request.data.copy()
 
@@ -599,53 +621,30 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if not data.get('contact_person'):
                 data['contact_person'] = str(data.get('contactPerson') or data.get('contact') or '').strip()
 
-            is_explicit_id = bool(data.get('lead_no') or data.get('lead_number') or data.get('leadNumber') or data.get('leadNo') or data.get('id'))
             lead_val = data.get('lead_no') or data.get('lead_number') or data.get('leadNumber') or data.get('leadNo') or data.get('id')
-            if is_explicit_id:
-                data['lead_no'] = lead_val
+            if lead_val:
+                data['lead_no'] = str(lead_val).strip()
                 if not data.get('id'):
-                    data['id'] = lead_val
-            else:
-                num_setting = NumberingSetting.objects.filter(doc_type='lead').first()
-                if num_setting:
-                    code = num_setting.generate_next_number(increment=True)
-                    while Lead.all_objects.filter(id=code).exists() or Lead.all_objects.filter(lead_no=code).exists():
-                        code = num_setting.generate_next_number(increment=True)
+                    data['id'] = data['lead_no']
                 else:
-                    import re
-                    all_ids = list(Lead.objects.values_list('id', flat=True)) + list(Lead.objects.values_list('lead_no', flat=True))
-                    max_num = 0
-                    for lid in all_ids:
-                        m = re.search(r'(\d+)$', str(lid))
-                        if m:
-                            max_num = max(max_num, int(m.group(1)))
-                    num = max(max_num + 1, Lead.all_objects.count() + 1)
-                    code = f"LEAD-2026-{num:04d}"
-                    while Lead.all_objects.filter(id=code).exists() or Lead.all_objects.filter(lead_no=code).exists():
-                        num += 1
-                        code = f"LEAD-2026-{num:04d}"
+                    data['id'] = str(data['id']).strip()
+            else:
+                code = self._next_free_lead_code()
                 data['id'] = code
                 data['lead_no'] = code
 
-            # 2. If lead with this exact ID or lead_no already exists in database, auto-assign next free number
-            target_id = data.get('id')
+            # 2. Check active AND soft-deleted leads so an explicit ID/lead_no never triggers a UNIQUE IntegrityError (500)
+            target_id = str(data.get('id') or '').strip()
+            target_lead_no = str(data.get('lead_no') or '').strip()
+            collision_q = Q()
             if target_id:
-                existing = Lead.objects.filter(id=target_id).first() or Lead.objects.filter(lead_no=target_id).first()
-                if existing:
-                    import re
-                    all_ids = list(Lead.objects.values_list('id', flat=True)) + list(Lead.objects.values_list('lead_no', flat=True))
-                    max_num = 0
-                    for lid in all_ids:
-                        m = re.search(r'(\d+)$', str(lid))
-                        if m:
-                            max_num = max(max_num, int(m.group(1)))
-                    num = max(max_num + 1, Lead.all_objects.count() + 1)
-                    code = f"LEAD-2026-{num:04d}"
-                    while Lead.all_objects.filter(id=code).exists() or Lead.all_objects.filter(lead_no=code).exists():
-                        num += 1
-                        code = f"LEAD-2026-{num:04d}"
-                    data['id'] = code
-                    data['lead_no'] = code
+                collision_q |= Q(id=target_id) | Q(lead_no=target_id)
+            if target_lead_no and target_lead_no != target_id:
+                collision_q |= Q(id=target_lead_no) | Q(lead_no=target_lead_no)
+            if not target_id or not target_lead_no or (collision_q and Lead.all_objects.filter(collision_q).exists()):
+                code = self._next_free_lead_code()
+                data['id'] = code
+                data['lead_no'] = code
 
             if not data.get('created_date'):
                 data['created_date'] = datetime.now().strftime('%Y-%m-%d')
@@ -655,10 +654,20 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if data.get('next_follow_up_date') is None:
                 data['next_follow_up_date'] = ''
 
-            serializer = self.get_serializer(data=data)
-            serializer.is_valid(raise_exception=True)
-            self.perform_create(serializer)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+            # Retry cleanly if another worker races on the same id/lead_no
+            for attempt in range(5):
+                serializer = self.get_serializer(data=data)
+                serializer.is_valid(raise_exception=True)
+                try:
+                    with transaction.atomic():
+                        self.perform_create(serializer)
+                    return Response(serializer.data, status=status.HTTP_201_CREATED)
+                except IntegrityError:
+                    if attempt == 4:
+                        raise
+                    code = self._next_free_lead_code()
+                    data['id'] = code
+                    data['lead_no'] = code
 
 
     @action(detail=True, methods=['post'], url_path='convert')
