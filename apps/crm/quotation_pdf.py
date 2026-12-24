@@ -575,27 +575,6 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     story.append(Paragraph("BILL OF QUANTITIES & PRICING", styles['SectionHeading']))
     story.append(Spacer(1, 2 * mm))
 
-    # Column widths: Total ~516 pt
-    col_w = [
-        24,   # Sr No
-        224,  # Description
-        48,   # Qty
-        72,   # Rate
-        48,   # GST%
-        100,  # Total
-    ]
-
-    table_data = [
-        [
-            Paragraph("#", styles['TableHeader']),
-            Paragraph("Equipment Description & Specifications", styles['TableHeaderLeft']),
-            Paragraph("Qty", styles['TableHeaderCenter']),
-            Paragraph("Unit Rate", styles['TableHeaderRight']),
-            Paragraph("GST %", styles['TableHeaderCenter']),
-            Paragraph("Total Amount", styles['TableHeaderRight']),
-        ]
-    ]
-
     if not items:
         # Default single row fallback
         items = [{
@@ -608,14 +587,61 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             'amount': subtotal or grand_total,
         }]
 
+    has_discount = any(float(itm.get('discountPercent') or itm.get('discount_percent') or 0) > 0 for itm in items)
+    gross_subtotal = sum(float(itm.get('rate') or 0) * float(itm.get('quantity') or 1) for itm in items)
+    discount_amt = max(0.0, gross_subtotal - subtotal) if has_discount else 0.0
+
+    # Column widths: Total ~516 pt
+    if has_discount:
+        col_w = [
+            22,   # Sr No
+            192,  # Description
+            48,   # Qty
+            66,   # Rate
+            42,   # Disc%
+            46,   # GST%
+            100,  # Total
+        ]
+        headers = [
+            Paragraph("#", styles['TableHeader']),
+            Paragraph("Equipment Description & Specifications", styles['TableHeaderLeft']),
+            Paragraph("Qty", styles['TableHeaderCenter']),
+            Paragraph("Unit Rate", styles['TableHeaderRight']),
+            Paragraph("Disc %", styles['TableHeaderCenter']),
+            Paragraph("GST %", styles['TableHeaderCenter']),
+            Paragraph("Total (Incl. GST)", styles['TableHeaderRight']),
+        ]
+    else:
+        col_w = [
+            24,   # Sr No
+            224,  # Description
+            48,   # Qty
+            72,   # Rate
+            48,   # GST%
+            100,  # Total
+        ]
+        headers = [
+            Paragraph("#", styles['TableHeader']),
+            Paragraph("Equipment Description & Specifications", styles['TableHeaderLeft']),
+            Paragraph("Qty", styles['TableHeaderCenter']),
+            Paragraph("Unit Rate", styles['TableHeaderRight']),
+            Paragraph("GST %", styles['TableHeaderCenter']),
+            Paragraph("Total (Incl. GST)", styles['TableHeaderRight']),
+        ]
+
+    table_data = [headers]
+
     for idx, itm in enumerate(items, 1):
         p_name = itm.get('productName') or itm.get('product_name') or machine_product or 'Fabrication & Process Equipment'
         p_desc = itm.get('description') or ''
         qty = itm.get('quantity', 1)
-        unit = itm.get('unit') or 'Nos'
+        qty_str = format_qty(qty)
+        raw_unit = str(itm.get('unit') or '').strip()
+        unit = 'Nos' if (not raw_unit or raw_unit == qty_str or raw_unit == str(qty).strip()) else raw_unit
         rate = float(itm.get('rate') or 0)
+        disc_pct = float(itm.get('discountPercent') or itm.get('discount_percent') or 0)
         tax_pct = float(itm.get('taxPercent') or itm.get('tax_percent') or 18)
-        amt = float(itm.get('amount') or 0) or (rate * float(qty))
+        amt = float(itm.get('amount') or 0) or (rate * float(qty) * (1 - disc_pct / 100.0) * (1 + tax_pct / 100.0))
 
         desc_flowables = [Paragraph(f"<b>{p_name}</b>", styles['TableCellBold'])]
         desc_lines = itm.get('descriptionLines') if isinstance(itm.get('descriptionLines'), list) else []
@@ -651,44 +677,37 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             desc_flowables.append(Spacer(1, 1 * mm))
             desc_flowables.append(Paragraph(formatted_html, styles['TableCellDesc']))
 
-        table_data.append([
+        row = [
             Paragraph(str(idx), styles['TableCellCenter']),
             desc_flowables,
-            Paragraph(f"{format_qty(qty)} {unit}", styles['TableCellCenter']),
+            Paragraph(f"{qty_str} {unit}", styles['TableCellCenter']),
             Paragraph(format_inr(rate), styles['TableCellRight']),
+        ]
+        if has_discount:
+            row.append(Paragraph(f"{disc_pct:g}%" if disc_pct > 0 else "—", styles['TableCellCenter']))
+        row.extend([
             Paragraph(f"{tax_pct:.0f}%", styles['TableCellCenter']),
             Paragraph(format_inr(amt), styles['TableCellRight']),
         ])
+        table_data.append(row)
 
-    # Subtotal row
-    table_data.append([
-        '',
-        '',
-        Paragraph("Taxable Subtotal:", styles['TotalLabel']),
-        '',
-        '',
-        Paragraph(format_inr(subtotal), styles['TotalValue']),
-    ])
+    last_col = len(col_w) - 1
+    label_end_col = last_col - 1
 
-    # GST row
-    table_data.append([
-        '',
-        '',
-        Paragraph("Applicable GST:", styles['TotalLabel']),
-        '',
-        '',
-        Paragraph(format_inr(tax_amount), styles['TotalValue']),
-    ])
+    def footer_row(lbl, val_str, lbl_style='TotalLabel', val_style='TotalValue'):
+        r = [''] * len(col_w)
+        r[2] = Paragraph(lbl, styles[lbl_style])
+        r[last_col] = Paragraph(val_str, styles[val_style])
+        return r
 
-    # Grand Total row
-    table_data.append([
-        '',
-        '',
-        Paragraph("Grand Total (INR):", styles['GrandTotalLabel']),
-        '',
-        '',
-        Paragraph(format_inr(grand_total), styles['GrandTotalValue']),
-    ])
+    footer_rows = []
+    if has_discount and discount_amt > 0:
+        footer_rows.append(footer_row("Gross Amount (Before Discount):", format_inr(gross_subtotal)))
+        footer_rows.append(footer_row("Less: Discount:", f"- {format_inr(discount_amt)}"))
+    footer_rows.append(footer_row("Taxable Subtotal:", format_inr(subtotal)))
+    footer_rows.append(footer_row("Applicable GST:", format_inr(tax_amount)))
+    footer_rows.append(footer_row("Grand Total (INR):", format_inr(grand_total), 'GrandTotalLabel', 'GrandTotalValue'))
+    table_data.extend(footer_rows)
 
     items_table = Table(table_data, colWidths=col_w, repeatRows=1)
 
@@ -709,22 +728,18 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
             t_style.append(('BACKGROUND', (0, r_idx), (-1, r_idx), colors.HexColor('#FAFBFD')))
 
     # Span bottom total labels
-    subtotal_row = num_item_rows + 1
-    gst_row = num_item_rows + 2
-    grand_row = num_item_rows + 3
+    first_footer = num_item_rows + 1
+    grand_row = num_item_rows + len(footer_rows)
+    for r_idx in range(first_footer, grand_row + 1):
+        t_style.append(('SPAN', (0, r_idx), (1, r_idx)))
+        t_style.append(('SPAN', (2, r_idx), (label_end_col, r_idx)))
 
     t_style.extend([
-        ('SPAN', (0, subtotal_row), (1, subtotal_row)),
-        ('SPAN', (2, subtotal_row), (4, subtotal_row)),
-        ('LINEABOVE', (2, subtotal_row), (5, subtotal_row), 0.75, c_border),
-        ('SPAN', (0, gst_row), (1, gst_row)),
-        ('SPAN', (2, gst_row), (4, gst_row)),
-        ('SPAN', (0, grand_row), (1, grand_row)),
-        ('SPAN', (2, grand_row), (4, grand_row)),
-        ('BACKGROUND', (2, grand_row), (5, grand_row), colors.HexColor('#FDF1E8')),
-        ('BOX', (2, grand_row), (5, grand_row), 1, c_primary),
-        ('TOPPADDING', (2, grand_row), (5, grand_row), 6),
-        ('BOTTOMPADDING', (2, grand_row), (5, grand_row), 6),
+        ('LINEABOVE', (2, first_footer), (last_col, first_footer), 0.75, c_border),
+        ('BACKGROUND', (2, grand_row), (last_col, grand_row), colors.HexColor('#FDF1E8')),
+        ('BOX', (2, grand_row), (last_col, grand_row), 1, c_primary),
+        ('TOPPADDING', (2, grand_row), (last_col, grand_row), 6),
+        ('BOTTOMPADDING', (2, grand_row), (last_col, grand_row), 6),
     ])
 
     items_table.setStyle(TableStyle(t_style))

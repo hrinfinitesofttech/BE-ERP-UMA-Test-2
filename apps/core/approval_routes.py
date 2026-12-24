@@ -79,7 +79,8 @@ class ApprovalRoutes(APIView):
         return Response({'users': [{
             'id': str(u.id), 'name': full_name(u), 'username': u.username,
             'department': u.department_name or '', 'designation': u.designation or '',
-            'role_type': u.role_type, 'approver_id': u.approver_id or '',
+            'role_type': u.role_type, 'is_superuser': bool(u.is_superuser),
+            'is_family_member': bool(getattr(u, 'is_family_member', False)), 'approver_id': u.approver_id or '',
         } for u in users]})
 
     def post(self, request):
