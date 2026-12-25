@@ -2,13 +2,14 @@
 import re
 from datetime import date, datetime, timedelta
 
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.models import AuditLog
 from . import gst_tools as T, posting
 from .finance_models import IntegrationSetting
 from .finance_views import FinanceReportView, month_end, parse_date, user_name
@@ -16,6 +17,29 @@ from .integration_providers import ProviderError, ProviderNotConnected, get_prov
 from .models import EWayBill, SalesInvoice
 
 SKIP = posting.SKIP_STATUSES
+GOODS_WORDS = ('reactor', 'tank', 'vessel', 'chimney', 'machine', 'boiler', 'filter', 'hopper', 'conveyor', 'mixer', 'dryer', 'skid', 'duct', 'plate', 'pipe', 'structure', 'flange', 'equipment')
+
+
+def _audit(request, action, page, record_id, notes='', old_value='', new_value=''):
+    """Write a non-sensitive GST compliance audit log row (never pass secrets or tokens)."""
+    try:
+        u = getattr(request, 'user', None)
+        AuditLog.objects.create(
+            user_id=str(getattr(u, 'id', '') or ''),
+            user_name=user_name(u) if u else '',
+            role=str(getattr(u, 'role', '') or ('Super Admin' if getattr(u, 'is_superuser', False) else 'User')),
+            department='Accounting & Finance',
+            action=action,
+            module='GST Compliance',
+            page=page,
+            record_id=str(record_id or ''),
+            old_value=str(old_value or '')[:2000],
+            new_value=str(new_value or '')[:2000],
+            ip_address=str((request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR') or '').split(',')[0].strip())[:60],
+            notes=str(notes or '')[:1000],
+        )
+    except Exception:
+        pass
 
 
 def invoices_of(period):
@@ -87,6 +111,7 @@ class SettingsView(APIView):
         if before != (s.provider, s.base_url, s.client_id, s.client_secret, s.gst_username, s.gst_password, s.sandbox, s.api_gstin):
             s.auth_token, s.token_expiry = '', None          # another account: log in again on the next call
         s.save()
+        _audit(request, 'UPDATE', 'API Settings', 'GST-CONFIG', f'provider={s.provider}, einvoice={s.einvoice_mode}, eway={s.eway_mode}, sandbox={s.sandbox}, api_gstin={s.api_gstin or "default"}')
         return Response(self.data())
 
 
@@ -203,16 +228,69 @@ class EInvoiceGenerateView(APIView):
                 payload = provider.sandbox_payload(payload)          # the test account only accepts its own seller
             res = provider.generate_irn(payload)
         except (ProviderNotConnected, ProviderError) as e:
+            _audit(request, 'ERROR', 'E-Invoice', inv.invoice_number, f'IRN generate failed (timeout={getattr(e, "is_timeout", False)}, code={getattr(e, "code", "")}): {e}')
+            if getattr(e, 'is_timeout', False):
+                return Response({'error': str(e), 'code': 'TIMEOUT', 'pendingVerification': True}, status=504)
             return _fail(e)
         if not res.get('irn'):
+            _audit(request, 'ERROR', 'E-Invoice', inv.invoice_number, 'Provider returned empty IRN')
             return Response({'error': 'The provider did not return an IRN.'}, status=502)
-        inv.irn, inv.ack_no, inv.ack_date, inv.einvoice_status = res['irn'], res['ackNo'], res['ackDate'], 'Generated'
-        inv.signed_qr_code, inv.qr_code_image = res.get('signedQrCode', ''), res.get('qrCodeImage', '')
-        if res.get('ewbNo'):
+        with transaction.atomic():
+            locked = SalesInvoice.objects.select_for_update().get(pk=inv.pk)
+            if locked.irn:
+                return Response({'irn': locked.irn, 'ackNo': locked.ack_no, 'ackDate': locked.ack_date.isoformat() if locked.ack_date else None,
+                                 'ewayBillNo': locked.e_way_bill_number, 'duplicate': True, 'sandbox': s.sandbox})
+            locked.irn, locked.ack_no, locked.ack_date, locked.einvoice_status = res['irn'], res['ackNo'], res['ackDate'], 'Generated'
+            locked.signed_qr_code, locked.qr_code_image = res.get('signedQrCode', ''), res.get('qrCodeImage', '')
+            if res.get('ewbNo'):
+                _save_eway(locked, res['ewbNo'], res.get('ewbValidTill'), {}, res.get('ewbDate'))
+            locked.save()
+            inv = locked
+        _audit(
+            request,
+            'APPROVE' if not res.get('duplicate') else 'UPDATE',
+            'E-Invoice',
+            inv.invoice_number,
+            f'{"Sandbox" if s.sandbox else "Live"} IRN saved (duplicate={res.get("duplicate", False)}, reconciled={res.get("reconciled", False)})',
+            new_value=f'irn={inv.irn[:16]}…, ack={inv.ack_no}, ewb={inv.e_way_bill_number}',
+        )
+        return Response({'irn': inv.irn, 'ackNo': inv.ack_no, 'ackDate': inv.ack_date.isoformat() if inv.ack_date else None, 'ewayBillNo': inv.e_way_bill_number,
+                         'duplicate': res.get('duplicate', False), 'reconciled': res.get('reconciled', False), 'sandbox': s.sandbox})
+
+
+class EInvoiceReconcileView(APIView):
+    """Safe timeout recovery: query IRP by document number/date (or IRN) without sending another Generate request."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, invoice):
+        s = IntegrationSetting.load()
+        inv = SalesInvoice.objects.filter(invoice_number=invoice).first()
+        if not inv:
+            return Response({'error': 'Invoice not found.'}, status=404)
+        if s.einvoice_mode != 'api':
+            return Response({'error': 'Reconciliation with IRP requires API mode (TaxPro GSP connected).'}, status=400)
+        try:
+            provider = get_provider(s)
+            res = provider.get_irn(inv.irn) if inv.irn else provider.irn_by_doc('INV', inv.invoice_number, inv.invoice_date.strftime('%d/%m/%Y'))
+        except (ProviderNotConnected, ProviderError) as e:
+            _audit(request, 'ERROR', 'E-Invoice', inv.invoice_number, f'Reconcile failed: {e}')
+            return _fail(e)
+        if not res.get('irn'):
+            _audit(request, 'UPDATE', 'E-Invoice', inv.invoice_number, 'Reconcile checked IRP: no IRN found')
+            return Response({'found': False, 'message': 'No IRN found on IRP for this invoice.'})
+        if inv.irn and inv.irn != res['irn']:
+            return Response({'error': 'IRP returned a different IRN than the saved one. Check manually before updating.'}, status=409)
+        inv.irn = res['irn']
+        inv.ack_no = res.get('ackNo') or inv.ack_no
+        inv.ack_date = res.get('ackDate') or inv.ack_date
+        inv.signed_qr_code = res.get('signedQrCode') or inv.signed_qr_code
+        inv.qr_code_image = res.get('qrCodeImage') or inv.qr_code_image
+        inv.einvoice_status = 'Cancelled' if str(res.get('status') or '').upper() in ('CNL', 'CANCELLED') else 'Generated'
+        if res.get('ewbNo') and not inv.e_way_bill_number:
             _save_eway(inv, res['ewbNo'], res.get('ewbValidTill'), {}, res.get('ewbDate'))
         inv.save()
-        return Response({'irn': inv.irn, 'ackNo': inv.ack_no, 'ackDate': inv.ack_date.isoformat() if inv.ack_date else None, 'ewayBillNo': inv.e_way_bill_number,
-                         'duplicate': res.get('duplicate', False), 'sandbox': s.sandbox})
+        _audit(request, 'UPDATE', 'E-Invoice', inv.invoice_number, f'Reconciled from IRP (status={inv.einvoice_status})', new_value=f'irn={inv.irn[:16]}…, ack={inv.ack_no}')
+        return Response({'found': True, 'irn': inv.irn, 'ackNo': inv.ack_no, 'status': inv.einvoice_status, 'ewayBillNo': inv.e_way_bill_number})
 
 
 class EInvoiceCancelView(APIView):
@@ -234,13 +312,17 @@ class EInvoiceCancelView(APIView):
             return Response({'error': 'Reason must be 1, 2, 3 or 4.'}, status=400)
         if inv.e_way_bill_number and EWayBill.objects.filter(eway_bill_no=inv.e_way_bill_number, status='Active').exists():
             return Response({'error': f'E-way bill {inv.e_way_bill_number} is active on this invoice. Cancel it on ewaybillgst.gov.in first, then mark it cancelled here.'}, status=400)
+        if inv.ack_date and timezone.now() - inv.ack_date > timedelta(hours=24) and s.einvoice_mode == 'api':
+            return Response({'error': 'The 24-hour IRP cancellation window for this IRN has expired. Issue a GST Credit Note instead.'}, status=400)
         if s.einvoice_mode == 'api':
             try:
                 get_provider(s).cancel_irn(inv.irn, reason, remark)
             except (ProviderNotConnected, ProviderError) as e:
+                _audit(request, 'ERROR', 'E-Invoice', inv.invoice_number, f'IRN cancel failed: {e}')
                 return _fail(e)
         inv.einvoice_status = 'Cancelled'
         inv.save()
+        _audit(request, 'REJECT', 'E-Invoice', inv.invoice_number, f'IRN cancelled (reason={reason}): {remark}', old_value=f'irn={inv.irn[:16]}…')
         return Response({'status': 'Cancelled', 'irn': inv.irn})
 
 
@@ -265,6 +347,113 @@ class EInvoiceDetailView(APIView):
                          'status': inv.einvoice_status, 'signedQrCode': inv.signed_qr_code, 'qrCodeImage': inv.qr_code_image, 'ewayBillNo': inv.e_way_bill_number})
 
 
+class EInvoiceDocumentView(APIView):
+    """Complete data payload to render the GST-compliant Tax Invoice / e-Invoice PDF from saved DB records."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, invoice):
+        inv = SalesInvoice.objects.filter(invoice_number=invoice).first() or SalesInvoice.objects.filter(id=invoice).first()
+        if not inv:
+            return Response({'error': 'Invoice not found.'}, status=404)
+        s = IntegrationSetting.load()
+        c, b = T.company(), T.buyer_of(inv)
+        intra = T.is_intra(inv, c['stateCode'], b['stateCode'])
+        lines = T.invoice_lines(inv, intra)
+        hsn_map = {}
+        for l in lines:
+            key = (l['hsn'] or '—', float(l['gstRate']))
+            row = hsn_map.setdefault(key, {'hsn': key[0], 'gstRate': key[1], 'taxable': 0.0, 'cgst': 0.0, 'sgst': 0.0, 'igst': 0.0, 'totalTax': 0.0})
+            row['taxable'] += float(l['taxable'])
+            row['cgst'] += float(l['cgst'])
+            row['sgst'] += float(l['sgst'])
+            row['igst'] += float(l['igst'])
+            row['totalTax'] += float(l['cgst'] + l['sgst'] + l['igst'])
+        ewb = EWayBill.objects.filter(invoice_number=inv.invoice_number).order_by('-created_at').first()
+        if not ewb and inv.e_way_bill_number:
+            ewb = EWayBill.objects.filter(eway_bill_no=inv.e_way_bill_number).first()
+        probs = T.readiness(inv) if b['gstin'] and not inv.irn else []
+        if inv.einvoice_status == 'Cancelled':
+            vstatus = 'Cancelled'
+        elif inv.irn and (inv.signed_qr_code or inv.qr_code_image):
+            vstatus = 'Sandbox Generated (Test)' if (s.einvoice_mode == 'api' and s.sandbox) else 'API Generated'
+        elif inv.irn:
+            vstatus = 'Manual Recorded (Verify on Portal)'
+        elif probs:
+            vstatus = 'Validation Error'
+        elif (inv.status or '').lower() == 'draft':
+            vstatus = 'Draft'
+        elif not b['gstin']:
+            vstatus = 'Not Required (B2C)'
+        else:
+            vstatus = 'Ready to Generate'
+        hsn_warnings = [
+            f'Line {l["n"]} ("{l["desc"][:40]}") uses SAC {l["hsn"]} (services) — verify whether a goods HSN is required.'
+            for l in lines
+            if l['hsn'].startswith('99') and any(w in l['desc'].lower() for w in GOODS_WORDS)
+        ]
+        return Response({
+            'company': c,
+            'buyer': {
+                **b,
+                'state': b['state'] or T.STATES.get(b['stateCode'], ''),
+                'placeOfSupply': inv.place_of_supply or (f"{T.STATES.get(b['stateCode'], '')} ({b['stateCode']})" if b['stateCode'] else ''),
+            },
+            'invoice': {
+                'invoiceNo': inv.invoice_number,
+                'invoiceDate': inv.invoice_date.isoformat() if inv.invoice_date else '',
+                'dueDate': inv.due_date.isoformat() if inv.due_date else '',
+                'salesOrderNumber': inv.sales_order_number,
+                'customerPoNumber': inv.customer_po_number,
+                'projectId': inv.project_id,
+                'jobNumber': inv.job_number,
+                'deliveryChallanNumber': inv.delivery_challan_number,
+                'paymentTerms': inv.payment_terms or '30 Days Net from Delivery',
+                'termsAndConditions': inv.terms_and_conditions,
+                'status': inv.status,
+                'reverseCharge': 'N',
+                'intraState': intra,
+                'taxableAmount': float(inv.taxable_amount or inv.subtotal or 0),
+                'discountTotal': float(inv.discount_total or 0),
+                'cgstAmount': float(inv.cgst_amount or inv.cgst_total or 0),
+                'sgstAmount': float(inv.sgst_amount or inv.sgst_total or 0),
+                'igstAmount': float(inv.igst_amount or inv.igst_total or 0),
+                'taxTotal': float(inv.tax_total or (inv.cgst_amount + inv.sgst_amount + inv.igst_amount)),
+                'roundOff': float(inv.round_off or 0),
+                'grandTotal': float(inv.grand_total or 0),
+                'irn': inv.irn,
+                'ackNo': inv.ack_no,
+                'ackDate': inv.ack_date.isoformat() if inv.ack_date else '',
+                'einvoiceStatus': inv.einvoice_status,
+                'signedQrCode': inv.signed_qr_code,
+                'qrCodeImage': inv.qr_code_image,
+                'eWayBillNumber': inv.e_way_bill_number,
+            },
+            'lines': [
+                {
+                    'sl': l['n'], 'description': l['desc'], 'hsn': l['hsn'], 'isService': l['isService'],
+                    'qty': float(l['qty']), 'unit': l['unit'], 'rate': float(l['rate']),
+                    'gross': float(l['gross']), 'discount': float(l['discount']), 'taxable': float(l['taxable']),
+                    'gstRate': float(l['gstRate']), 'cgst': float(l['cgst']), 'sgst': float(l['sgst']),
+                    'igst': float(l['igst']), 'total': float(l['total']),
+                }
+                for l in lines
+            ],
+            'hsnSummary': list(hsn_map.values()),
+            'ewayBill': {
+                'ewayBillNo': ewb.eway_bill_no, 'status': ewb.status, 'vehicleNumber': ewb.vehicle_number,
+                'transporterName': ewb.transporter_name, 'transporterId': ewb.transporter_id,
+                'distanceKm': ewb.distance_km, 'validFrom': ewb.valid_from.isoformat() if ewb.valid_from else '',
+                'validUpto': ewb.valid_upto.isoformat() if ewb.valid_upto else '',
+                'consignmentValue': float(ewb.consignment_value or 0),
+            } if ewb else None,
+            'sandbox': s.sandbox,
+            'mode': s.einvoice_mode,
+            'verificationStatus': vstatus,
+            'problems': probs,
+            'hsnWarnings': hsn_warnings,
+        })
+
+
 class ConnectionTestView(APIView):
     """Log in to the provider with the saved keys. Nothing is generated and nothing is charged."""
     permission_classes = [permissions.IsAuthenticated]
@@ -273,8 +462,11 @@ class ConnectionTestView(APIView):
         if not _manager(request):
             return Response({'error': 'Only a manager or admin can test the connection.'}, status=403)
         try:
-            return Response(get_provider(IntegrationSetting.load()).test())
+            res = get_provider(IntegrationSetting.load()).test()
+            _audit(request, 'UPDATE', 'API Settings', 'GST-TEST', f'Connection OK ({("sandbox" if res.get("sandbox") else "live")}, gstin={res.get("gstin")})')
+            return Response(res)
         except (ProviderNotConnected, ProviderError) as e:
+            _audit(request, 'ERROR', 'API Settings', 'GST-TEST', f'Connection failed: {e}')
             return _fail(e)
 
 
@@ -285,17 +477,34 @@ class EwayListView(APIView):
     def get(self, request):
         period = _period(request)
         s = IntegrationSetting.load()
-        have = {e.invoice_number: e for e in EWayBill.objects.exclude(invoice_number='')}
+        have = {}
+        for ewb in EWayBill.objects.exclude(invoice_number='').order_by('-created_at'):
+            prev = have.get(ewb.invoice_number)
+            if prev is None or (prev.status != 'Active' and ewb.status == 'Active'):
+                have[ewb.invoice_number] = ewb
         rows = []
         for i in invoices_of(period):
             value = float(i.grand_total)
             required = value > float(s.eway_threshold)
-            e = have.get(i.invoice_number) or ({'eway_bill_no': i.e_way_bill_number} if i.e_way_bill_number else None)
-            rows.append({'invoiceNo': i.invoice_number, 'date': i.invoice_date.isoformat(), 'customer': i.customer_name, 'value': value, 'required': required, 'irn': i.irn if i.einvoice_status != 'Cancelled' else '',
-                         'ewayBillNo': (e.eway_bill_no if hasattr(e, 'eway_bill_no') else e['eway_bill_no']) if e else '', 'validUpto': e.valid_upto.isoformat() if e is not None and getattr(e, 'valid_upto', None) else None,
-                         'status': 'Generated' if e else ('Pending' if required else 'Not required (value below limit)')})
-        return Response({'period': period, 'threshold': float(s.eway_threshold), 'rows': rows, 'pending': sum(1 for r in rows if r['required'] and not r['ewayBillNo']),
-                         'mode': s.eway_mode, 'provider': s.provider,
+            e = have.get(i.invoice_number)
+            ewb_no = e.eway_bill_no if e else (i.e_way_bill_number or '')
+            mismatch = ''
+            if e and e.status != 'Cancelled':
+                if abs(float(e.consignment_value or 0) - value) > 1:
+                    mismatch = f'EWB value ₹{float(e.consignment_value or 0):,.2f} != Invoice ₹{value:,.2f}'
+                elif (e.customer_name or '').strip().lower() != (i.customer_name or '').strip().lower():
+                    mismatch = f'EWB customer "{e.customer_name}" != Invoice "{i.customer_name}"'
+            rows.append({'invoiceNo': i.invoice_number, 'date': i.invoice_date.isoformat(), 'customer': i.customer_name, 'value': value, 'required': required,
+                         'irn': i.irn if i.einvoice_status != 'Cancelled' else '', 'einvoiceStatus': i.einvoice_status or '',
+                         'ewayBillNo': ewb_no, 'ewbStatus': e.status if e else ('Generated' if i.e_way_bill_number else ''),
+                         'validFrom': e.valid_from.isoformat() if e and e.valid_from else None,
+                         'validUpto': e.valid_upto.isoformat() if e and e.valid_upto else None,
+                         'vehicleNumber': e.vehicle_number if e else '', 'transporterName': e.transporter_name if e else '', 'distanceKm': e.distance_km if e else 0,
+                         'mismatch': mismatch,
+                         'status': (e.status if e else 'Generated') if ewb_no else ('Pending' if required else 'Not required (value below limit)')})
+        return Response({'period': period, 'threshold': float(s.eway_threshold), 'rows': rows,
+                         'pending': sum(1 for r in rows if r['required'] and (not r['ewayBillNo'] or r['ewbStatus'] == 'Cancelled')),
+                         'mode': s.eway_mode, 'sandbox': s.sandbox, 'provider': s.provider,
                          'note': 'The ₹50,000 limit applies to the consignment; several invoices on one vehicle can add up. Some states have a higher limit for movement inside the state - confirm with your CA.'})
 
 
@@ -343,8 +552,8 @@ class EwayGenerateView(APIView):
         inv = SalesInvoice.objects.filter(invoice_number=request.data.get('invoice_number') or request.data.get('invoiceNumber') or '').first()
         if not inv:
             return Response({'error': 'Invoice not found.'}, status=404)
-        if inv.e_way_bill_number:
-            return Response({'error': f'E-way bill {inv.e_way_bill_number} is already on this invoice.'}, status=400)
+        if inv.e_way_bill_number and EWayBill.objects.filter(eway_bill_no=inv.e_way_bill_number, status='Active').exists():
+            return Response({'error': f'E-way bill {inv.e_way_bill_number} is already active on this invoice.'}, status=400)
         if not inv.irn or inv.einvoice_status == 'Cancelled':
             return Response({'error': 'Generate the e-invoice (IRN) first: through this API the e-way bill is made from the IRN. Invoices without an IRN (customer without GSTIN) '
                                       'still use the e-way bill file.'}, status=400)
@@ -376,12 +585,15 @@ class EwayGenerateView(APIView):
         try:
             res = get_provider(s).generate_eway_by_irn(body)
         except (ProviderNotConnected, ProviderError) as e:
+            _audit(request, 'ERROR', 'E-Way Bill', inv.invoice_number, f'EWB generate failed: {e}')
             return _fail(e)
         if not res.get('ewbNo'):
+            _audit(request, 'ERROR', 'E-Way Bill', inv.invoice_number, 'Provider returned empty EWB number')
             return Response({'error': 'The provider did not return an e-way bill number.'}, status=502)
         _save_eway(inv, res['ewbNo'], res.get('ewbValidTill'), {**t, 'distanceKm': distance}, res.get('ewbDate'))
         inv.save()
-        return Response({'ewayBillNo': res['ewbNo'], 'validUpto': res['ewbValidTill'].isoformat() if res.get('ewbValidTill') else None, 'invoice': inv.invoice_number}, status=201)
+        _audit(request, 'APPROVE', 'E-Way Bill', res['ewbNo'], f'{"Sandbox" if s.sandbox else "Live"} EWB generated from IRN for {inv.invoice_number}', new_value=f'vehicle={t["vehicleNo"]}, dist={distance}km')
+        return Response({'ewayBillNo': res['ewbNo'], 'validUpto': res['ewbValidTill'].isoformat() if res.get('ewbValidTill') else None, 'invoice': inv.invoice_number, 'sandbox': s.sandbox}, status=201)
 
 
 class EwayRecordView(APIView):
@@ -414,7 +626,152 @@ class EwayRecordView(APIView):
             distance_km=int(d.get('distance_km') or d.get('distanceKm') or 0), consignment_value=inv.grand_total, valid_upto=valid_upto, status='Active')
         inv.e_way_bill_number = no
         inv.save()
+        _audit(request, 'CREATE', 'E-Way Bill', no, f'Manual EWB recorded for {inv.invoice_number}', new_value=f'vehicle={(d.get("vehicle_no") or d.get("vehicleNo") or "").upper()}, dist={d.get("distance_km") or d.get("distanceKm") or 0}km')
         return Response({'ewayBillNo': no, 'invoice': inv.invoice_number}, status=201)
+
+
+class EwayDetailView(APIView):
+    """Full E-Way Bill print summary from saved DB records + linked Sales Invoice (no hardcoded supplier GSTIN)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ewb_no):
+        ewb = EWayBill.objects.filter(eway_bill_no=ewb_no).first() or EWayBill.objects.filter(id=ewb_no).first()
+        if not ewb:
+            return Response({'error': 'E-Way Bill not found.'}, status=404)
+        s = IntegrationSetting.load()
+        c = T.company()
+        inv = SalesInvoice.objects.filter(invoice_number=ewb.invoice_number).first() if ewb.invoice_number else None
+        b = T.buyer_of(inv) if inv else {'name': ewb.customer_name, 'gstin': ewb.customer_gstin, 'address': ewb.delivery_address, 'shipping': ewb.delivery_address,
+                                         'city': '', 'state': T.STATES.get((ewb.customer_gstin or '')[:2], ''), 'pincode': ewb.delivery_pincode,
+                                         'stateCode': (ewb.customer_gstin or '')[:2]}
+        intra = T.is_intra(inv, c['stateCode'], b['stateCode']) if inv else (b['stateCode'] == c['stateCode'] if b['stateCode'] else True)
+        lines = T.invoice_lines(inv, intra) if inv else []
+        mismatches = []
+        if inv:
+            if abs(float(ewb.consignment_value or 0) - float(inv.grand_total or 0)) > 1:
+                mismatches.append(f'Consignment value (₹{float(ewb.consignment_value or 0):,.2f}) does not match invoice {inv.invoice_number} grand total (₹{float(inv.grand_total or 0):,.2f}).')
+            if (ewb.customer_name or '').strip().lower() != (inv.customer_name or '').strip().lower():
+                mismatches.append(f'Customer on E-Way Bill ("{ewb.customer_name}") does not match invoice ("{inv.customer_name}").')
+            if ewb.invoice_date and inv.invoice_date and ewb.invoice_date != inv.invoice_date:
+                mismatches.append(f'Document date on E-Way Bill ({ewb.invoice_date}) does not match invoice ({inv.invoice_date}).')
+        return Response({
+            'ewayBill': {
+                'ewayBillNo': ewb.eway_bill_no, 'invoiceNumber': ewb.invoice_number, 'invoiceDate': ewb.invoice_date.isoformat() if ewb.invoice_date else '',
+                'deliveryChallanNumber': ewb.delivery_challan_number, 'status': ewb.status, 'transporterName': ewb.transporter_name,
+                'transporterId': ewb.transporter_id, 'vehicleNumber': ewb.vehicle_number, 'distanceKm': ewb.distance_km,
+                'consignmentValue': float(ewb.consignment_value or 0), 'validFrom': ewb.valid_from.isoformat() if ewb.valid_from else '',
+                'validUpto': ewb.valid_upto.isoformat() if ewb.valid_upto else '', 'remarks': ewb.remarks,
+                'deliveryAddress': ewb.delivery_address or b.get('shipping') or b.get('address') or '',
+                'deliveryPincode': ewb.delivery_pincode or b.get('pincode') or '',
+            },
+            'company': c,
+            'recipient': {**b, 'state': b.get('state') or T.STATES.get(b.get('stateCode', ''), '')},
+            'invoice': {
+                'invoiceNo': inv.invoice_number, 'irn': inv.irn, 'einvoiceStatus': inv.einvoice_status,
+                'taxableAmount': float(inv.taxable_amount or inv.subtotal or 0),
+                'cgstAmount': float(inv.cgst_amount or inv.cgst_total or 0),
+                'sgstAmount': float(inv.sgst_amount or inv.sgst_total or 0),
+                'igstAmount': float(inv.igst_amount or inv.igst_total or 0),
+                'grandTotal': float(inv.grand_total or 0),
+                'intraState': intra,
+            } if inv else None,
+            'items': [
+                {'hsn': l['hsn'], 'description': l['desc'], 'qty': float(l['qty']), 'unit': l['unit'], 'taxable': float(l['taxable']),
+                 'gstRate': float(l['gstRate']), 'cgstRate': float(l['gstRate'] / 2) if intra else 0, 'sgstRate': float(l['gstRate'] / 2) if intra else 0,
+                 'igstRate': 0 if intra else float(l['gstRate'])}
+                for l in lines
+            ],
+            'sandbox': s.sandbox,
+            'mode': s.eway_mode,
+            'mismatches': mismatches,
+        })
+
+
+class EwayUpdateVehicleView(APIView):
+    """Record updated Part-B vehicle/transporter details. (Standalone EWB API update needs TaxPro EWB API docs.)"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, ewb_no):
+        ewb = EWayBill.objects.filter(eway_bill_no=ewb_no).first()
+        if not ewb:
+            return Response({'error': 'E-Way Bill not found.'}, status=404)
+        if ewb.status == 'Cancelled':
+            return Response({'error': 'Cannot update vehicle on a cancelled E-Way Bill.'}, status=400)
+        t = _transport(request.data)
+        probs = []
+        if not (t['vehicleNo'] or t['transporterId']):
+            probs.append('Vehicle number or Transporter ID is needed.')
+        if t['vehicleNo'] and not re.fullmatch(r'[A-Z]{2}[0-9A-Z]{2,4}[A-Z]{0,3}[0-9]{1,4}', t['vehicleNo']) and not t['vehicleNo'].startswith('TMP'):
+            probs.append(f'Vehicle number {t["vehicleNo"]} does not look right (e.g. GJ06AX4471).')
+        if t['transporterId'] and not T.validate_gstin(t['transporterId'])['valid'] and not re.fullmatch(r'\d{2}[A-Z0-9]{13}', t['transporterId']):
+            probs.append('Transporter ID must be a 15-character GSTIN / TRANSIN.')
+        if probs:
+            return Response({'error': 'Vehicle / transporter details are invalid.', 'problems': probs}, status=400)
+        old = f'vehicle={ewb.vehicle_number}, transporter={ewb.transporter_name}, id={ewb.transporter_id}'
+        if t['vehicleNo']:
+            ewb.vehicle_number = t['vehicleNo']
+        if t['transporterName']:
+            ewb.transporter_name = t['transporterName']
+        if t['transporterId']:
+            ewb.transporter_id = t['transporterId']
+        if t['distanceKm']:
+            try:
+                ewb.distance_km = int(float(t['distanceKm']))
+            except ValueError:
+                pass
+        reason = str(request.data.get('reason') or '').strip()
+        if reason:
+            ewb.remarks = f'{ewb.remarks}\n[{timezone.localdate()}] Vehicle updated: {reason}'.strip()[:1000]
+        ewb.save()
+        _audit(request, 'UPDATE', 'E-Way Bill', ewb.eway_bill_no, f'Part-B recorded update ({reason or "no reason"})', old_value=old,
+               new_value=f'vehicle={ewb.vehicle_number}, transporter={ewb.transporter_name}, id={ewb.transporter_id}')
+        return Response({
+            'ewayBillNo': ewb.eway_bill_no,
+            'vehicleNumber': ewb.vehicle_number,
+            'transporterName': ewb.transporter_name,
+            'note': 'Recorded in ERP only. Update Part-B on ewaybillgst.gov.in as well until TaxPro standalone E-Way Bill API documentation is integrated.',
+        })
+
+
+class EwayCancelView(APIView):
+    """Mark an E-Way Bill cancelled (manager/admin only, checks 24-hour window)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, ewb_no):
+        if not _manager(request):
+            return Response({'error': 'Only a manager or admin can cancel an E-Way Bill.'}, status=403)
+        ewb = EWayBill.objects.filter(eway_bill_no=ewb_no).first()
+        if not ewb:
+            return Response({'error': 'E-Way Bill not found.'}, status=404)
+        if ewb.status == 'Cancelled':
+            return Response({'error': 'E-Way Bill is already cancelled.'}, status=400)
+        remark = str(request.data.get('remark') or '').strip() or 'Cancelled'
+        if ewb.valid_from and timezone.now() - ewb.valid_from > timedelta(hours=24) and not request.data.get('confirm_portal_cancelled'):
+            return Response({'error': 'The 24-hour government E-Way Bill cancellation window has expired. Cancel/reject it on ewaybillgst.gov.in (if eligible) first, or confirm portal cancellation.'}, status=400)
+        ewb.status = 'Cancelled'
+        ewb.remarks = f'{ewb.remarks}\n[{timezone.localdate()}] Cancelled: {remark}'.strip()[:1000]
+        ewb.save()
+        _audit(request, 'REJECT', 'E-Way Bill', ewb.eway_bill_no, f'Marked cancelled: {remark}', old_value='Active', new_value='Cancelled')
+        return Response({
+            'ewayBillNo': ewb.eway_bill_no,
+            'status': 'Cancelled',
+            'note': 'Marked cancelled in ERP. Ensure the E-Way Bill is also cancelled on ewaybillgst.gov.in (standalone EWB cancel API requires TaxPro EWB API docs).',
+        })
+
+
+class LogsView(APIView):
+    """GST Compliance API & user audit trail (never contains passwords or auth tokens)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        rows = AuditLog.objects.filter(module='GST Compliance').order_by('-timestamp')[:200]
+        return Response({'logs': [
+            {
+                'id': r.id, 'timestamp': r.timestamp.isoformat(), 'userName': r.user_name, 'role': r.role,
+                'action': r.action, 'page': r.page, 'recordId': r.record_id, 'notes': r.notes,
+                'oldValue': r.old_value, 'newValue': r.new_value,
+            } for r in rows
+        ]})
 
 
 # ----------------------------------------------------------------------------------------------- return files
@@ -487,5 +844,13 @@ class DataCheckView(APIView):
                 if 'Company ' in pr or 'Customer has no GSTIN' in pr:
                     continue          # already listed above / not an error
                 add('Invoice', inv.invoice_number, pr, '/accounting/sales-invoices', 'Open sales invoices')
+            for l in T.invoice_lines(inv, T.is_intra(inv, c['stateCode'], T.buyer_of(inv)['stateCode'])):
+                if l['hsn'].startswith('99') and any(w in l['desc'].lower() for w in GOODS_WORDS):
+                    add('Invoice', inv.invoice_number, f'Line {l["n"]} ("{l["desc"][:35]}") uses SAC {l["hsn"]} (services) — verify HSN classification with CA.', '/accounting/sales-invoices', 'Open sales invoices')
+
+        for ewb in EWayBill.objects.exclude(invoice_number='').exclude(status='Cancelled')[:200]:
+            inv = SalesInvoice.objects.filter(invoice_number=ewb.invoice_number).first()
+            if inv and abs(float(ewb.consignment_value or 0) - float(inv.grand_total or 0)) > 1:
+                add('Invoice', ewb.eway_bill_no, f'E-Way Bill value (₹{float(ewb.consignment_value or 0):,.2f}) mismatches invoice {inv.invoice_number} (₹{float(inv.grand_total or 0):,.2f}).', '/accounting/e-waybill', 'Open E-Way Bills')
         return Response({'issues': issues, 'count': len(issues), 'ok': not issues,
                          'summary': {a: sum(1 for i in issues if i['area'] == a) for a in ('Company', 'Customer', 'Supplier', 'Invoice')}})

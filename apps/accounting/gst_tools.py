@@ -93,9 +93,25 @@ def company():
     c = CompanySetting.objects.first()
     pol = AccountingPolicy.load()
     gstin = (pol.company_gstin or (c.gstin if c else '') or '').strip().upper()
-    return {'name': getattr(c, 'company_name', ''), 'gstin': gstin, 'pan': pol.company_pan or getattr(c, 'pan', ''), 'address': getattr(c, 'address', ''),
-            'city': getattr(c, 'city', ''), 'pincode': getattr(c, 'pincode', ''), 'state': getattr(c, 'state', ''), 'email': getattr(c, 'email', ''),
-            'phone': getattr(c, 'phone', ''), 'stateCode': gstin[:2] if len(gstin) >= 2 else pol.state_code}
+    state_code = gstin[:2] if len(gstin) >= 2 else (pol.state_code or '24')
+    return {
+        'name': getattr(c, 'company_name', ''),
+        'gstin': gstin,
+        'pan': pol.company_pan or getattr(c, 'pan', ''),
+        'cin': getattr(c, 'cin', ''),
+        'address': getattr(c, 'address', ''),
+        'city': getattr(c, 'city', ''),
+        'pincode': getattr(c, 'pincode', ''),
+        'state': getattr(c, 'state', '') or STATES.get(state_code, ''),
+        'country': getattr(c, 'country', 'India'),
+        'email': getattr(c, 'email', ''),
+        'phone': getattr(c, 'phone', ''),
+        'stateCode': state_code,
+        'bankName': getattr(c, 'bank_name', ''),
+        'bankAccountNo': getattr(c, 'bank_account_no', ''),
+        'bankIfsc': getattr(c, 'bank_ifsc', ''),
+        'bankBranch': getattr(c, 'bank_branch', ''),
+    }
 
 
 def buyer_of(inv):

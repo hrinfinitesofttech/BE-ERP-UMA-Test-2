@@ -162,6 +162,62 @@ class SalesInvoiceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             'receipt': CustomerReceiptSerializer(receipt).data
         })
 
+    def update(self, request, *args, **kwargs):
+        import json as _json
+        from decimal import Decimal as _D, InvalidOperation as _InvOp
+        inv = self.get_object()
+        if inv.irn and (inv.einvoice_status or '').lower() != 'cancelled':
+            allowed_keys = {
+                'paid_amount', 'paidAmount', 'outstanding_amount', 'outstandingAmount',
+                'payment_status', 'paymentStatus', 'status', 'e_way_bill_number', 'eWayBillNumber',
+                'delivery_challan_number', 'deliveryChallanNumber', 'deliveryChallanNo',
+            }
+            field_map = {
+                'invoiceNumber': 'invoice_number', 'invoiceDate': 'invoice_date', 'dueDate': 'due_date',
+                'customerId': 'customer_id', 'customerName': 'customer_name', 'customerGstin': 'customer_gstin',
+                'billingAddress': 'billing_address', 'shippingAddress': 'shipping_address',
+                'placeOfSupply': 'place_of_supply', 'grandTotal': 'grand_total', 'subTotal': 'taxable_amount',
+                'subtotal': 'taxable_amount', 'taxableAmount': 'taxable_amount', 'cgstAmount': 'cgst_amount',
+                'sgstAmount': 'sgst_amount', 'igstAmount': 'igst_amount', 'taxTotal': 'tax_total',
+            }
+            blocked = []
+            for k, new in request.data.items():
+                if k in allowed_keys:
+                    continue
+                attr = field_map.get(k, k)
+                if not hasattr(inv, attr):
+                    continue
+                cur = getattr(inv, attr)
+                if cur == new:
+                    continue
+                if isinstance(cur, (list, dict)):
+                    if _json.dumps(cur, sort_keys=True, default=str) == _json.dumps(new, sort_keys=True, default=str):
+                        continue
+                else:
+                    try:
+                        if _D(str(cur or 0)) == _D(str(new or 0)):
+                            continue
+                    except (_InvOp, ValueError, TypeError):
+                        pass
+                    if str(cur or '') == str(new or ''):
+                        continue
+                blocked.append(k)
+            if blocked:
+                return Response(
+                    {'error': f'This invoice already has an IRN ({inv.irn[:12]}…) and is locked against edits ({", ".join(blocked[:5])}). Cancel the IRN within 24 hours or issue a Credit/Debit Note.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        inv = self.get_object()
+        if inv.irn and (inv.einvoice_status or '').lower() != 'cancelled':
+            return Response(
+                {'error': f'Cannot delete invoice {inv.invoice_number} because an active IRN is registered on it. Cancel the IRN first.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=['post'], url_path='post')
     def post_invoice(self, request, pk=None):
         inv = self.get_object()
@@ -512,8 +568,15 @@ class EWayBillViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     filterset_fields = ['status', 'customer_id', 'vehicle_number']
 
     def create(self, request, *args, **kwargs):
+        import re
         data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
-        ewb_no = data.get('eway_bill_no') or data.get('ewayBillNo') or f"24{int(datetime.now().timestamp())}"
+        raw_ewb = str(data.get('eway_bill_no') or data.get('ewayBillNo') or '').strip()
+        ewb_no = re.sub(r'\D', '', raw_ewb)
+        if len(ewb_no) != 12:
+            return Response(
+                {'error': 'Enter the valid 12-digit E-Way Bill number issued by the government portal (fake/auto-generated numbers are not allowed).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data['id'] = data.get('id') or ewb_no
         data['eway_bill_no'] = ewb_no
         data['invoice_number'] = data.get('invoice_number') or data.get('invoiceNumber', '')

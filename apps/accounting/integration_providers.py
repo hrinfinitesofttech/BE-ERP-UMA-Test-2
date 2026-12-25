@@ -27,10 +27,11 @@ class ProviderNotConnected(Exception):
 class ProviderError(Exception):
     """The provider or the government portal refused the request. `code` is the portal error code when there is one."""
 
-    def __init__(self, message, code='', info=None):
+    def __init__(self, message, code='', info=None, is_timeout=False):
         super().__init__(message)
         self.code = str(code or '')
         self.info = info or []
+        self.is_timeout = bool(is_timeout)
 
 
 class Provider:
@@ -148,9 +149,12 @@ class TaxProProvider(Provider):
                 continue
             return self._parse(text, status)
         if last is not None and 'Tunnel connection failed' in str(last):
-            raise ProviderError('The server could not reach TaxPro: the hosting account blocks outside websites (PythonAnywhere free plan allows only '
-                                'whitelisted sites). Upgrade the plan or ask PythonAnywhere to whitelist charteredinfo.com.')
-        raise ProviderError(f'TaxPro could not be reached ({getattr(last, "reason", last)}). Check the internet connection and try again.')
+            raise ProviderError('The server could not reach TaxPro: outbound HTTPS appears blocked by the server firewall or proxy. Allow outbound access to charteredinfo.com.')
+        is_timeout = isinstance(last, (socket.timeout, TimeoutError)) or 'timed out' in str(last).lower()
+        raise ProviderError(
+            f'TaxPro could not be reached ({getattr(last, "reason", last)}). Check the internet connection and try again.',
+            is_timeout=is_timeout,
+        )
 
     @staticmethod
     def _parse(text, status=200):
@@ -222,6 +226,14 @@ class TaxProProvider(Provider):
         try:
             d = self._call('POST', '/eicore/dec/v1.03/Invoice', {'QrCodeSize': 250}, payload) or {}
         except ProviderError as e:
+            if e.is_timeout:
+                # Timeout does NOT mean failure on IRP: return immediately so the worker doesn't hang behind Nginx,
+                # and tell the operator to run Check / Reconcile IRN before retrying.
+                raise ProviderError(
+                    'Pending verification: TaxPro timed out while generating the IRN. Do NOT retry blindly — click "Check" (Reconcile IRN) first so no duplicate IRN is created.',
+                    code='TIMEOUT',
+                    is_timeout=True,
+                )
             if e.code != '2150':
                 raise
             # the invoice was registered before (e.g. the answer was lost): fetch its IRN instead of failing

@@ -165,6 +165,13 @@ class SalesInvoiceSerializer(UniversalModelSerializerMixin, serializers.ModelSer
         ret['paidAmount'] = float(instance.paid_amount)
         ret['outstandingAmount'] = float(instance.outstanding_amount)
         ret['paymentStatus'] = instance.payment_status
+        ret['deliveryChallanNumber'] = instance.delivery_challan_number
+        ret['eWayBillNumber'] = instance.e_way_bill_number
+        ret['irn'] = instance.irn
+        ret['ackNo'] = instance.ack_no
+        ret['ackDate'] = instance.ack_date.isoformat() if instance.ack_date else ''
+        ret['einvoiceStatus'] = instance.einvoice_status
+        ret['hasQr'] = bool(instance.signed_qr_code or instance.qr_code_image)
         ret['createdBy'] = instance.created_by
         return ret
 
@@ -478,7 +485,7 @@ class EWayBillSerializer(UniversalModelSerializerMixin, serializers.ModelSeriali
             if camel in data and snake not in data:
                 data[snake] = data.pop(camel)
         if not data.get('eway_bill_no'):
-            data['eway_bill_no'] = data.get('id') or f"24{int(datetime.now().timestamp())}"
+            raise serializers.ValidationError({'eway_bill_no': 'Enter the valid 12-digit E-Way Bill number from the government portal.'})
         if not data.get('id'):
             data['id'] = data['eway_bill_no']
         if not data.get('customer_name'):
