@@ -181,6 +181,36 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
                 data['country'] = 'India'
         return super().to_internal_value(data)
 
+    def _lead_creator_map(self):
+        cache_owner = self.parent if isinstance(getattr(self, 'parent', None), serializers.ListSerializer) else self
+        cmap = getattr(cache_owner, '_lead_creator_map_cache', None)
+        if cmap is not None:
+            return cmap
+        cmap = {}
+        try:
+            from django.db.models import Q
+            from apps.core.models import AuditLog
+            qs = (
+                AuditLog.objects
+                .filter(action__iexact='CREATE')
+                .filter(
+                    Q(page__iexact='Leads')
+                    | Q(page__iexact='Lead')
+                    | (Q(module__iexact='CRM') & Q(record_id__istartswith='LEAD-'))
+                )
+                .exclude(user_name='')
+                .order_by('timestamp')
+                .values_list('record_id', 'user_name')
+            )
+            for rid, uname in qs:
+                key = str(rid or '').strip()
+                if key and key not in cmap:
+                    cmap[key] = str(uname).strip()
+        except Exception:
+            pass
+        cache_owner._lead_creator_map_cache = cmap
+        return cmap
+
     def to_representation(self, instance):
         rep = super().to_representation(instance)
         rep['leadNo'] = instance.lead_no
@@ -195,6 +225,14 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
         rep['assignedSalesPersonName'] = instance.assigned_sales_person_name
         rep['nextFollowUpDate'] = str(instance.next_follow_up_date) if instance.next_follow_up_date else ''
         rep['createdDate'] = str(instance.created_date) if instance.created_date else ''
+        cmap = self._lead_creator_map()
+        creator_name = (
+            cmap.get(str(instance.id or '').strip())
+            or cmap.get(str(instance.lead_no or '').strip())
+            or ''
+        )
+        rep['createdBy'] = creator_name
+        rep['created_by'] = creator_name
         rep['convertedCustomerId'] = instance.converted_customer_id
         rep['convertedEnquiryId'] = instance.converted_enquiry_id
         rep['convertedOpportunityId'] = instance.converted_opportunity_id

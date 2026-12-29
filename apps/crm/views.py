@@ -661,6 +661,23 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 try:
                     with transaction.atomic():
                         self.perform_create(serializer)
+                    try:
+                        u = request.user
+                        if u and getattr(u, 'is_authenticated', False):
+                            lead_obj = serializer.instance
+                            AuditLog.objects.create(
+                                user_id=str(getattr(u, 'id', '') or ''),
+                                user_name=str(approver_name(u) or ''),
+                                role=str(getattr(u, 'role_name', '') or getattr(u, 'role_type', '') or ''),
+                                department=str(getattr(u, 'department_name', '') or ''),
+                                action='CREATE',
+                                module='CRM',
+                                page='Leads',
+                                record_id=str(lead_obj.id or lead_obj.lead_no or ''),
+                                notes=f'Created lead {lead_obj.lead_no or lead_obj.id}',
+                            )
+                    except Exception:
+                        pass
                     return Response(serializer.data, status=status.HTTP_201_CREATED)
                 except IntegrityError:
                     if attempt == 4:
