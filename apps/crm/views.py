@@ -681,13 +681,21 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         cust_code = f"CUST-{num_c:03d}"
         cust_id = f"CUST-2026-{num_c:04d}"
 
+        lead_gstin = (lead.gstin or '').strip().upper()
+        lead_pan = lead_gstin[2:12] if len(lead_gstin) >= 12 else ''
+        lead_equip = (
+            lead.product_name
+            if (lead.product_name or '').strip() not in ('', 'Process Equipment', 'Industrial Process Equipment')
+            else (lead.machine_type or lead.product_name or '')
+        )
         customer = Customer.objects.create(
             id=cust_id,
             customer_code=cust_code,
             customer_type='company',
             company_name=lead.company_name,
             industry=lead.industry,
-            gstin=lead.gstin,
+            gstin=lead_gstin,
+            pan=lead_pan,
             website=lead.website,
             contact_person=lead.contact_person,
             designation=lead.designation,
@@ -701,6 +709,7 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             country=lead.country,
             pincode=lead.pincode,
             assigned_sales_person=lead.assigned_sales_person_name,
+            linked_lead_id=lead.id,
             created_date=datetime.now().strftime('%Y-%m-%d'),
         )
 
@@ -768,7 +777,8 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 customer_email=lead.email or '',
                 contact_person=lead.contact_person or '',
                 contact_mobile=lead.mobile or '',
-                machine_product=lead.product_name,
+                machine_product=lead_equip,
+                machine_type=lead.machine_type or '',
                 quantity=lead.quantity or 1,
                 requirement=lead.requirement_description or f"Enquiry created on customer conversion from lead {lead.lead_no}",
                 status='active',
@@ -823,6 +833,11 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 num_e += 1
                 code = f"ENQ-2026-{num_e:04d}"
 
+        lead_equip = (
+            lead.product_name
+            if (lead.product_name or '').strip() not in ('', 'Process Equipment', 'Industrial Process Equipment')
+            else (lead.machine_type or lead.product_name or '')
+        )
         enquiry = Enquiry.objects.create(
             id=code,
             enquiry_no=code,
@@ -833,8 +848,8 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             contact_person=lead.contact_person,
             contact_mobile=lead.mobile,
             enquiry_date=datetime.now().strftime('%Y-%m-%d'),
-            requirement=lead.requirement_description or f"Enquiry for {lead.product_name}",
-            machine_product=lead.product_name,
+            requirement=lead.requirement_description or (f"Enquiry for {lead_equip}" if lead_equip else f"Enquiry from lead {lead.lead_no}"),
+            machine_product=lead_equip,
             machine_type=lead.machine_type or '',
             application=lead.application or '',
             capacity=lead.capacity or '',
@@ -1318,6 +1333,11 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 data['sales_person_id'] = str(request.user.id)
                 if not (data.get('sales_person_name') or data.get('salesPersonName')):
                     data['sales_person_name'] = approver_name(request.user)
+            # stamp preparedBy on initial revisions so maker-checker self-approval guard always knows who created it
+            if isinstance(data.get('revisions'), list):
+                for _rev in data['revisions']:
+                    if isinstance(_rev, dict) and not (_rev.get('preparedBy') or _rev.get('prepared_by')):
+                        _rev['preparedBy'] = approver_name(request.user)
 
             # Price is mandatory: every item of every revision must have a unit rate above zero
             unpriced = []
@@ -1362,14 +1382,56 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='add-revision')
     def add_revision(self, request, pk=None):
+        import re as _re
         quotation = self.get_object()
-        revision_data = request.data.get('revision') or request.data
+        raw_rev = request.data.get('revision') or request.data
+        revision_data = dict(raw_rev) if isinstance(raw_rev, dict) else {}
         revisions = list(quotation.revisions or [])
+        existing_nums = {
+            str(r.get('revisionNumber') or r.get('revision_number') or '').lower()
+            for r in revisions if isinstance(r, dict)
+        }
+        rev_no = str(revision_data.get('revisionNumber') or revision_data.get('revision_number') or '').strip()
+        if not rev_no or rev_no.lower() in existing_nums:
+            max_idx = -1
+            for r in revisions:
+                if isinstance(r, dict):
+                    m = _re.search(r'(\d+)$', str(r.get('revisionNumber') or r.get('revision_number') or ''))
+                    if m:
+                        max_idx = max(max_idx, int(m.group(1)))
+            rev_no = f'Rev-{max(len(revisions), max_idx + 1):02d}'
+        # A brand-new revision always starts fresh as draft with NO inherited approval or rejection!
+        for k in ('approvedBy', 'approved_by', 'approvedAt', 'approved_at', 'approvalComment', 'rejectionReason', 'rejection_reason', 'revision_number'):
+            revision_data.pop(k, None)
+        revision_data['revisionNumber'] = rev_no
+        revision_data['status'] = 'draft'
+        revision_data['preparedBy'] = approver_name(request.user)
         revisions.append(revision_data)
         quotation.revisions = revisions
-        if revision_data.get('revisionNumber') or revision_data.get('revision_number'):
-            quotation.current_revision = revision_data.get('revisionNumber') or revision_data.get('revision_number')
-        quotation.save(update_fields=['revisions', 'current_revision'])
+        quotation.current_revision = rev_no
+        quotation.status = 'draft'
+        quotation.approved_by = ''
+        quotation.approved_at = None
+        quotation.rejection_reason = ''
+        # Keep quotation summary amounts synced to the newly active revision
+        sub = revision_data.get('subTotal') if revision_data.get('subTotal') is not None else revision_data.get('sub_total')
+        tax = revision_data.get('taxAmount') if revision_data.get('taxAmount') is not None else revision_data.get('tax_amount')
+        grand = revision_data.get('grandTotal') if revision_data.get('grandTotal') is not None else revision_data.get('grand_total')
+        update_fields = ['revisions', 'current_revision', 'status', 'approved_by', 'approved_at', 'rejection_reason']
+        if sub is not None:
+            quotation.subtotal = sub
+            update_fields.append('subtotal')
+        if tax is not None:
+            quotation.tax_amount = tax
+            update_fields.append('tax_amount')
+        if grand is not None:
+            quotation.total_amount = grand
+            quotation.grand_total = grand
+            update_fields.extend(['total_amount', 'grand_total'])
+        if isinstance(revision_data.get('items'), list):
+            quotation.items = revision_data['items']
+            update_fields.append('items')
+        quotation.save(update_fields=list(dict.fromkeys(update_fields)))
         return Response(QuotationSerializer(quotation).data)
 
     @action(detail=True, methods=['post'], url_path='update-revision')
@@ -1602,13 +1664,20 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='approve')
     def approve(self, request, pk=None):
+        from .quotation_approval import is_self_quotation, number_of
         quotation = self.get_object()
-        
+        revision_no = request.data.get('revisionNumber') or request.data.get('revision_number')
+        revision = find_revision(quotation, revision_no)
+        if is_self_quotation(request.user, quotation, revision):
+            return Response(
+                {'error': 'You cannot approve a quotation you prepared yourself. Ask another authorized approver or Super Admin.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         denied = refusal(request.user, requester_of(quotation), can_approve(request.user),
                          'Only the CRM & Sales manager or an admin can approve a quotation.')
         if denied:
             return denied
-        revision = find_revision(quotation)
         if approval_of(quotation, revision):
             return Response({'error': 'Quotation is already approved.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1620,33 +1689,50 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         quotation.approved_by = approver
         from django.utils import timezone
         quotation.approved_at = timezone.now()
-        
+
         revisions = list(quotation.revisions or [])
+        target_rev = revision
+        target_no = number_of(revision) if revision is not None else ''
         if revisions:
-            revisions[-1]['status'] = 'approved'
-            revisions[-1]['approvedBy'] = approver
-            revisions[-1]['approvalComment'] = comment
+            matched_idx = None
+            for idx, r in enumerate(revisions):
+                if isinstance(r, dict) and number_of(r).lower() == target_no.lower():
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                matched_idx = len(revisions) - 1
+            revisions[matched_idx]['status'] = 'approved'
+            revisions[matched_idx]['approvedBy'] = approver
+            revisions[matched_idx]['approvedAt'] = quotation.approved_at.isoformat()
+            revisions[matched_idx]['approvalComment'] = comment
+            target_rev = revisions[matched_idx]
+            quotation.current_revision = number_of(target_rev)
         quotation.revisions = revisions
-        quotation.save(update_fields=['status', 'approved_by', 'approved_at', 'revisions'])
-        if revisions:
-            record_approval(quotation, revisions[-1], request.user)
+        quotation.save(update_fields=['status', 'approved_by', 'approved_at', 'revisions', 'current_revision'])
+        if target_rev is not None:
+            record_approval(quotation, target_rev, request.user)
 
         log_approval_audit(user_info, 'APPROVE', 'CRM', 'Quotation', quotation.id, comment)
         return Response(QuotationSerializer(quotation).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='reject')
     def reject(self, request, pk=None):
+        from .quotation_approval import is_self_quotation, number_of
         quotation = self.get_object()
-        
-        # 1. Authorization check
-        allowed, err_resp, user_info = validate_approval_permission(
-            request,
-            allowed_departments=['Sales', 'Commercial', 'Marketing', 'Management'],
-            allowed_roles=['Sales Manager', 'Manager', 'Director', 'Admin'],
-            requester=requester_of(quotation)
-        )
-        if not allowed:
-            return err_resp
+        revision_no = request.data.get('revisionNumber') or request.data.get('revision_number')
+        revision = find_revision(quotation, revision_no)
+        if is_self_quotation(request.user, quotation, revision):
+            return Response(
+                {'error': 'You cannot reject a quotation you prepared yourself.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # 1. Authorization check (same CRM/Sales/top-mgmt rule as approve — never Project/Design Head)
+        denied = refusal(request.user, requester_of(quotation), can_approve(request.user),
+                         'Only the CRM & Sales manager or an admin can reject a quotation.')
+        if denied:
+            return denied
+        user_info = get_current_user_info(request)
 
         # 2. Transition guard
         valid_trans, trans_resp = validate_approval_transition(quotation.status, 'reject')
@@ -1656,11 +1742,13 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         reason = request.data.get('reason') or request.data.get('rejectionReason') or request.data.get('rejection_reason') or 'Commercial or technical discrepancy'
         quotation.status = 'rejected'
         quotation.rejection_reason = reason
-        
+
         revisions = list(quotation.revisions or [])
         if revisions:
-            revisions[-1]['status'] = 'rejected'
-            revisions[-1]['rejectionReason'] = reason
+            target_no = number_of(revision) if revision is not None else ''
+            matched_idx = next((i for i, r in enumerate(revisions) if isinstance(r, dict) and number_of(r).lower() == target_no.lower()), len(revisions) - 1)
+            revisions[matched_idx]['status'] = 'rejected'
+            revisions[matched_idx]['rejectionReason'] = reason
         quotation.revisions = revisions
         quotation.save(update_fields=['status', 'rejection_reason', 'revisions'])
 
@@ -1670,24 +1758,20 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='update-status')
     def update_status(self, request, pk=None):
+        from .quotation_approval import is_self_quotation, number_of
         quotation = self.get_object()
         revision_no = request.data.get('revisionNumber') or request.data.get('revision_number')
         new_status = request.data.get('status')
         if not new_status:
             return Response({'error': 'Status is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Apply role permissions for critical transitions if auth context exists
-        user_info = {}
-        has_auth_context = (
-            (getattr(request, 'user', None) and getattr(request.user, 'is_authenticated', False)) or
-            (settings.DEBUG and (
-                bool(request.headers.get('X-User-Role') if hasattr(request, 'headers') else None) or
-                bool(request.META.get('HTTP_X_USER_ROLE') if hasattr(request, 'META') else None) or
-                bool(request.data.get('_test_user') if isinstance(request.data, dict) else None)
-            ))
-        )
         revision = find_revision(quotation, revision_no)
-        approves = may_decide(request.user, requester_of(quotation), can_approve(request.user))
+        if new_status.lower() in ['approved', 'rejected'] and is_self_quotation(request.user, quotation, revision):
+            return Response(
+                {'error': 'You cannot approve or reject a quotation you prepared yourself. Ask another authorized approver or Super Admin.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        approves = may_decide(request.user, requester_of(quotation), can_approve(request.user)) and not is_self_quotation(request.user, quotation, revision)
         if new_status.lower() in ['approved', 'rejected'] and not approves:
             denied = refusal(request.user, requester_of(quotation), False,
                              'Only the CRM & Sales manager or an admin can approve or reject a quotation.')
@@ -1696,10 +1780,11 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             return Response({'error': NOT_APPROVED}, status=status.HTTP_403_FORBIDDEN)
 
         # Apply state machine guards
+        update_fields = ['status', 'revisions', 'approved_by', 'approved_at', 'rejection_reason']
         if new_status.lower() == 'approved':
             if approval_of(quotation, revision):
                 return Response({'error': 'Quotation is already approved.'}, status=status.HTTP_400_BAD_REQUEST)
-            if quotation.status.lower() == 'rejected':
+            if (revision or {}).get('status', quotation.status).lower() == 'rejected':
                 return Response({'error': 'Cannot approve a rejected quotation. Submit a new revision first.'}, status=status.HTTP_400_BAD_REQUEST)
             quotation.approved_by = approver_name(request.user)
             from django.utils import timezone
@@ -1707,21 +1792,37 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if revision is not None:
                 record_approval(quotation, revision, request.user)
         elif new_status.lower() == 'rejected':
-            if quotation.status.lower() == 'rejected':
+            if (revision or {}).get('status', quotation.status).lower() == 'rejected':
                 return Response({'error': 'Quotation is already rejected.'}, status=status.HTTP_400_BAD_REQUEST)
-            if quotation.status.lower() == 'approved':
+            if approval_of(quotation, revision):
                 return Response({'error': 'Cannot reject an already approved quotation.'}, status=status.HTTP_400_BAD_REQUEST)
             quotation.rejection_reason = request.data.get('reason') or request.data.get('rejectionReason') or ''
+        elif new_status.lower() in ('draft', 'internal_review', 'pending_approval'):
+            # Requesting approval / resetting a revision clears stale header approval flags so the active revision is checked cleanly.
+            quotation.approved_by = ''
+            quotation.approved_at = None
+            quotation.rejection_reason = ''
+            if revision is not None:
+                quotation.current_revision = number_of(revision)
+                update_fields.append('current_revision')
 
         quotation.status = new_status
         revisions = list(quotation.revisions or [])
         matched = False
+        target_no = number_of(revision) if revision is not None else str(revision_no or '')
         for r in revisions:
-            if not revision_no or (r.get('revisionNumber') == revision_no) or (r.get('revision_number') == revision_no):
+            if not isinstance(r, dict):
+                continue
+            rno = number_of(r)
+            if not target_no or rno.lower() == target_no.lower():
                 r['status'] = new_status
                 if new_status.lower() == 'approved':
                     r['approvedBy'] = quotation.approved_by
                     r['approvedAt'] = quotation.approved_at.isoformat() if quotation.approved_at else ''
+                elif new_status.lower() in ('draft', 'internal_review', 'pending_approval'):
+                    r.pop('approvedBy', None)
+                    r.pop('approvedAt', None)
+                    r.pop('rejectionReason', None)
                 matched = True
         if not matched and revisions:
             revisions[-1]['status'] = new_status
@@ -1729,7 +1830,7 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 revisions[-1]['approvedBy'] = quotation.approved_by
                 revisions[-1]['approvedAt'] = quotation.approved_at.isoformat() if quotation.approved_at else ''
         quotation.revisions = revisions
-        quotation.save(update_fields=['status', 'revisions', 'approved_by', 'approved_at', 'rejection_reason'])
+        quotation.save(update_fields=list(dict.fromkeys(update_fields)))
         return Response(QuotationSerializer(quotation).data)
 
     @action(detail=True, methods=['post'], url_path='send-email')

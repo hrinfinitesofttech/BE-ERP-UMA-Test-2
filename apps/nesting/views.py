@@ -215,6 +215,24 @@ def same_kind(a, b):
             and abs((a.thickness_mm or 0) - (b.thickness_mm or 0)) < 1e-6)
 
 
+def material_kind(material):
+    """Material family prefix for safe plate matching (SS vs MS vs GI vs AL...)."""
+    m = ''.join((material or '').upper().split())
+    if m.startswith('SS') or m.startswith('S.S'):
+        return 'SS'
+    if m.startswith('MS') or m.startswith('M.S'):
+        return 'MS'
+    if m.startswith('GI') or m.startswith('G.I'):
+        return 'GI'
+    if m.startswith('AL'):
+        return 'AL'
+    if m.startswith('CRC'):
+        return 'CRC'
+    if m.startswith('HRC'):
+        return 'HRC'
+    return ''
+
+
 def check_sheet_for(work, sheet):
     """
     Customer material is used only for that customer's works; and while the customer's own sheets of the same
@@ -237,6 +255,8 @@ def check_sheet_for(work, sheet):
 def take_sheet(work, sheet, qty, who):
     """Take sheets out of the store for a work."""
     check_sheet_for(work, sheet)
+    if (sheet.length_mm or 0) <= 0 or (sheet.width_mm or 0) <= 0:
+        raise Refused(f'Sheet {sheet.sheet_no} has no dimensions (0 × 0 mm). Edit its length and width in the Sheet Store first.')
     if qty > sheet.quantity:
         raise Refused(f'Only {sheet.quantity} sheet(s) of {sheet.sheet_no} are in the store.')
     sheet.quantity -= qty
@@ -620,11 +640,25 @@ class WorkAction(Base):
         elif action == 'cancel':
             if work.status in (NestingWork.DONE, NestingWork.CANCELLED, NestingWork.CUTTING):
                 raise Refused('This work cannot be cancelled now.')
-            if plates_out:
-                raise Refused('Put the plates back in the store first.')
-            if str(user.id) != work.requested_by_id and not can_approve(user):
+            requester = find_user(work.requested_by_id, work.requested_by)
+            is_owner = str(user.id) == work.requested_by_id or (not work.requested_by_id and work.requested_by and same_party(work.requested_by, name_of(user)))
+            can_cancel = is_owner or can_approve(user) or may_decide(user, requester, can_approve(user))
+            if not can_cancel:
                 raise Refused('Only the person who asked for it or the approver can cancel.', 403)
+            if plates_out:
+                if work.status == NestingWork.REQUESTED:
+                    # Withdrawing a pending approval request releases its held plate(s) back to the store
+                    for u in work.uses.select_related('sheet').order_by('id'):
+                        if u.quantity > u.returned_qty:
+                            put_back(u, u.quantity - u.returned_qty, [], who)
+                else:
+                    raise Refused('Put the plates back in the store first.')
             work.status = NestingWork.CANCELLED
+            work.reject_reason = text(d, 'reason') or ('Withdrawn by requester' if is_owner else '')
+            notify('nesting', f'Cutting work withdrawn: {work.number}' if plates_out else f'Cutting work cancelled: {work.number}',
+                   (f'{who} withdrew {work.number} {work.task_name}; plate(s) returned to Sheet Store.'
+                    if plates_out else f'{who} cancelled {work.number} {work.task_name}.'),
+                   '/nesting/cutting?tab=works')
 
         elif action == 'take':
             if work.status not in before_approval:
@@ -830,8 +864,8 @@ class Sheets(Base):
         qty = whole(d, 'Number of sheets', 'quantity', minimum=1)
         reusable = str(pick(d, 'is_offcut', 'isOffcut') or '').lower() in ('1', 'true', 'yes', 'on')
         length, width = size(d, 'Length', 'length_mm', 'lengthMm'), size(d, 'Width', 'width_mm', 'widthMm')
-        if reusable and not (length and width):
-            raise Refused('Enter the length and width of the reusable piece.')
+        if length <= 0 or width <= 0:
+            raise Refused('Enter the length and width (mm) of the sheet — both must be greater than 0.')
         customer = owner_of(d)
         sheet = NestingSheet.objects.create(
             material=material, grade=text(d, 'grade', limit=60), thickness_mm=thickness, length_mm=length, width_mm=width,
@@ -911,8 +945,9 @@ class SheetDetail(Base):
                 new['project_id'] = ''
         if has('project_id', 'projectId') and new.get('customer_name', sheet.customer_name):
             new['project_id'] = text(d, 'project_id', 'projectId', limit=64)
-        if sheet.is_offcut and not (new.get('length_mm', sheet.length_mm) and new.get('width_mm', sheet.width_mm)):
-            raise Refused('Enter the length and width of the reusable piece.')
+        if has('length_mm', 'lengthMm') or has('width_mm', 'widthMm') or sheet.is_offcut:
+            if new.get('length_mm', sheet.length_mm) <= 0 or new.get('width_mm', sheet.width_mm) <= 0:
+                raise Refused('Enter the length and width (mm) of the sheet — both must be greater than 0.')
 
         changed = []
         for field, label in self.FIELDS:
@@ -1246,6 +1281,16 @@ def parts_work(request, job, rows, d):
     sheets = whole(d, 'Number of sheets', 'sheets', 'sheet_quantity', 'sheetQuantity', minimum=1) \
         if pick(d, 'sheets', 'sheet_quantity', 'sheetQuantity') is not None else 1
     parts = [p for p, _ in chosen]
+    part_kinds = sorted({material_kind(p.material) for p in parts if material_kind(p.material)})
+    if len(part_kinds) > 1:
+        raise Refused(f'Selected parts mix different materials ({", ".join(part_kinds)}). Put parts of one material on each plate.')
+    missing_thk = [p.part_no for p in parts if not p.thickness_mm or p.thickness_mm <= 0]
+    if missing_thk:
+        raise Refused(f'Thickness is missing for {", ".join(missing_thk)}. Set the thickness in Design Parts before sending for cutting.')
+    part_thks = sorted({round(float(p.thickness_mm), 4) for p in parts})
+    if len(part_thks) > 1:
+        labels = ', '.join(f'{t:g} mm' for t in part_thks)
+        raise Refused(f'Selected parts have different thicknesses ({labels}). Put parts of the same thickness on each plate.')
     work = NestingWork.objects.create(
         project_type='internal', project_id=job.project_id, design_job_id=job.id,
         design_part=parts[0] if len(parts) == 1 else None, project_name=design_label(job)[:255],
@@ -1256,6 +1301,11 @@ def parts_work(request, job, rows, d):
     for part, qty in chosen:
         WorkPart.objects.create(work=work, part=part, quantity=qty)
     sheet = sheet_from(d, work, sheets, who)
+    sheet_kind = material_kind(sheet.material)
+    if sheet_kind and part_kinds and sheet_kind not in part_kinds:
+        raise Refused(f'Plate {sheet.sheet_no} is {sheet.material}, but the selected part(s) are {", ".join(part_kinds)}. Choose a matching plate.')
+    if sheet.thickness_mm and part_thks and abs(float(sheet.thickness_mm) - part_thks[0]) > 1e-6:
+        raise Refused(f'Plate {sheet.sheet_no} is {sheet.thickness_mm:g} mm, but the selected part(s) are {part_thks[0]:g} mm. Choose a matching plate.')
     take_sheet(work, sheet, sheets, who)
     approver = approver_of(request.user)
     notify('projects', 'Plate cutting needs your approval',

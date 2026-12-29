@@ -163,7 +163,14 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
             data.pop('leadNo', None)
         else:
             if not data.get('product_name'):
-                data['product_name'] = data.get('productName') or data.get('notes') or data.get('requirement_description') or 'Industrial Process Equipment'
+                data['product_name'] = (
+                    data.get('productName')
+                    or data.get('machine_type')
+                    or data.get('machineType')
+                    or data.get('requirement_description')
+                    or data.get('notes')
+                    or 'Industrial Process Equipment'
+                )
             if not data.get('lead_no'):
                 data['lead_no'] = data.get('leadNumber') or data.get('id') or f"LEAD-{int(datetime.now().timestamp())}"
             if not data.get('id'):
@@ -205,8 +212,11 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
                     rep['companyName'] = q.customer_name
                     if rep.get('contactPerson') in ('', 'Contact Person', 'Contact', None) and q.contact_person:
                         rep['contactPerson'] = q.contact_person
-                    if rep.get('productName') in ('', 'Process Equipment', 'Industrial Process Equipment', None) and q.machine_product:
-                        rep['productName'] = q.machine_product
+                    if rep.get('productName') in ('', 'Process Equipment', 'Industrial Process Equipment', None):
+                        if instance.machine_type:
+                            rep['productName'] = instance.machine_type
+                        elif q.machine_product:
+                            rep['productName'] = q.machine_product
                     if (not rep.get('quantity') or rep.get('quantity') == 0) and q.quantity:
                         rep['quantity'] = q.quantity
                 else:
@@ -1284,20 +1294,11 @@ class QuotationSerializer(UniversalModelSerializerMixin, serializers.ModelSerial
                 self._approval_records = by_quote
             records = self._approval_records.get(instance.id, {})
         rep['revisions'] = show_approvals(instance, revs, records)
-        # may the signed-in user approve it (the person's approver, else the sales manager rule)
+        # may the signed-in user approve it (maker-checker blocks self-approval even for admins / CRM head)
         request = self.context.get('request')
         if request is not None and request.user.is_authenticated:
             from .quotation_approval import can_decide
-            if in_list:
-                memo = getattr(self, '_can_decide', None)
-                if memo is None:
-                    memo = self._can_decide = {}
-                who = (instance.sales_person_id, instance.sales_person_name)
-                if who not in memo:
-                    memo[who] = can_decide(request.user, instance)
-                rep['canIApprove'] = memo[who]
-            else:
-                rep['canIApprove'] = can_decide(request.user, instance)
+            rep['canIApprove'] = can_decide(request.user, instance)
         rep['items'] = items
         rep['subtotal'] = subtotal
         rep['taxAmount'] = tax_amount

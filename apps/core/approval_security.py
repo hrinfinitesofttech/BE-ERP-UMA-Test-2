@@ -124,14 +124,16 @@ def validate_approval_permission(request, allowed_departments=None, allowed_role
         if admin_account(user):
             return True, None, user_info
 
-    # 1. Admin bypass
+    # 1. Admin bypass (only exact top-level management, NOT 'Project Management' / 'Documents Management')
+    dept_clean = user_info['department'].strip().lower()
+    top_mgmt = dept_clean in {'management', 'top management', 'executive', 'director', 'directors', 'admin', 'administration', 'founder', 'owner'}
     is_admin = (
         user_info['is_superuser'] or 
         user_info['is_staff'] or 
         user_info['username'].lower() in {'admin', 'superadmin'} or
         'admin' in user_info['role'].lower() or
-        'management' in user_info['department'].lower() or
-        'management' in user_info['role'].lower()
+        top_mgmt or
+        'management' in user_info['role'].lower() and 'project' not in user_info['role'].lower() and 'document' not in user_info['role'].lower()
     )
     if is_admin:
         return True, None, user_info
@@ -142,7 +144,11 @@ def validate_approval_permission(request, allowed_departments=None, allowed_role
     # 2. Check department
     if allowed_departments:
         allowed_depts_lower = [d.lower() for d in allowed_departments]
-        if not any(d in user_dept for d in allowed_depts_lower):
+        dept_ok = any(
+            top_mgmt if d == 'management' else d in user_dept
+            for d in allowed_depts_lower
+        )
+        if not dept_ok:
             return False, Response({
                 'error': f"Permission denied: Department '{user_info['department']}' is not authorized to approve this document. Required: {', '.join(allowed_departments)}",
                 'code': 'WRONG_DEPARTMENT'

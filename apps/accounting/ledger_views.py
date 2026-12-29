@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+from django.db import transaction
 from django.db.models import Sum, Q
 from django.utils import timezone
 from rest_framework import viewsets, serializers, permissions, status
@@ -72,10 +73,38 @@ class LedgerEntrySerializer(serializers.ModelSerializer):
 
 
 class VoucherSerializer(serializers.ModelSerializer):
+    line_details = serializers.SerializerMethodField()
+
     class Meta:
         model = Voucher
-        fields = '__all__'
-        read_only_fields = ['voucher_no', 'total_amount', 'created_at']
+        fields = ['id', 'voucher_no', 'voucher_type', 'voucher_date', 'reference', 'narration',
+                  'lines', 'line_details', 'total_amount', 'status', 'created_by', 'created_at']
+        read_only_fields = ['voucher_no', 'total_amount', 'created_at', 'line_details']
+
+    def get_line_details(self, obj):
+        lmap = getattr(self, '_ledger_map', None)
+        if lmap is None:
+            lmap = {
+                l['id']: {'name': l['name'], 'group_name': l['group__name']}
+                for l in Ledger.objects.select_related('group').values('id', 'name', 'group__name')
+            }
+            self._ledger_map = lmap
+        out = []
+        for ln in (obj.lines or []):
+            lid = ln.get('ledger_id')
+            try:
+                info = lmap.get(int(lid), {}) if lid is not None else {}
+            except (TypeError, ValueError):
+                info = {}
+            out.append({
+                'ledger_id': lid,
+                'ledger_name': info.get('name') or ln.get('ledger_name') or f'Ledger #{lid}',
+                'group_name': info.get('group_name') or '',
+                'debit': float(Decimal(str(ln.get('debit') or 0))),
+                'credit': float(Decimal(str(ln.get('credit') or 0))),
+                'narration': ln.get('narration') or '',
+            })
+        return out
 
     def validate_lines(self, lines):
         if not lines or len(lines) < 2:
@@ -224,16 +253,85 @@ class VoucherViewSet(viewsets.ModelViewSet):
 
     PREFIX = {'Payment': 'PMT', 'Receipt': 'RCT', 'Journal': 'JV', 'Contra': 'CNT'}
 
-    def perform_create(self, serializer):
-        vt = serializer.validated_data.get('voucher_type', 'Journal')
+    def _next_no(self, vt):
         prefix = self.PREFIX.get(vt, 'VCH')
+        fy = reports.fy_range()[2]
         n = Voucher.objects.filter(voucher_type=vt).count() + 1
-        no = f"{prefix}-{reports.fy_range()[2]}-{n:04d}"
+        no = f"{prefix}-{fy}-{n:04d}"
         while Voucher.objects.filter(voucher_no=no).exists():
             n += 1
-            no = f"{prefix}-{reports.fy_range()[2]}-{n:04d}"
+            no = f"{prefix}-{fy}-{n:04d}"
+        return no
+
+    def perform_create(self, serializer):
+        vt = serializer.validated_data.get('voucher_type', 'Journal')
+        no = self._next_no(vt)
         total = sum(Decimal(str(l.get('debit') or 0)) for l in serializer.validated_data['lines'])
         serializer.save(voucher_no=no, total_amount=total, created_by=getattr(self.request.user, 'username', ''))
+
+    def update(self, request, *args, **kwargs):
+        voucher = self.get_object()
+        if str(voucher.voucher_no).startswith('DEP-'):
+            return Response({'error': 'System depreciation vouchers cannot be edited.'}, status=400)
+        if (voucher.status or '').lower() == 'reversed':
+            return Response({'error': 'A reversed voucher cannot be edited. Create a new voucher instead.'}, status=400)
+        if (voucher.narration or '').startswith('Reversal of '):
+            return Response({'error': 'A reversal voucher cannot be edited for audit integrity.'}, status=400)
+        return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        lines = serializer.validated_data.get('lines', serializer.instance.lines)
+        total = sum(Decimal(str(l.get('debit') or 0)) for l in lines)
+        serializer.save(total_amount=total)
+
+    def destroy(self, request, *args, **kwargs):
+        voucher = self.get_object()
+        if (voucher.status or '').lower() == 'reversed':
+            return Response({'error': 'A reversed voucher must remain in the register for audit trail.'}, status=400)
+        if str(voucher.voucher_no).startswith('DEP-'):
+            return Response({'error': 'System depreciation vouchers cannot be deleted.'}, status=400)
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=['post'])
+    @transaction.atomic
+    def reverse(self, request, pk=None):
+        orig = Voucher.objects.select_for_update().filter(pk=pk).first()
+        if not orig:
+            return Response({'error': 'Voucher not found.'}, status=404)
+        if str(orig.voucher_no).startswith('DEP-'):
+            return Response({'error': 'System depreciation vouchers cannot be reversed here.'}, status=400)
+        if (orig.status or '').lower() == 'reversed':
+            return Response({'error': f'{orig.voucher_no} is already reversed.'}, status=400)
+        reason = str(request.data.get('reason') or '').strip()[:250]
+        rev_date = _parse(request.data.get('reversal_date'), date.today())
+        rev_lines = [
+            {
+                'ledger_id': ln.get('ledger_id'),
+                'debit': str(ln.get('credit') or '0'),
+                'credit': str(ln.get('debit') or '0'),
+                'narration': ln.get('narration') or f'Reversal of {orig.voucher_no}',
+            }
+            for ln in (orig.lines or [])
+        ]
+        rev_no = self._next_no(orig.voucher_type)
+        narr = f"Reversal of {orig.voucher_no}" + (f": {reason}" if reason else '')
+        rev = Voucher.objects.create(
+            voucher_no=rev_no,
+            voucher_type=orig.voucher_type,
+            voucher_date=rev_date,
+            reference=orig.voucher_no,
+            narration=narr,
+            lines=rev_lines,
+            total_amount=orig.total_amount,
+            status='Posted',
+            created_by=getattr(request.user, 'username', ''),
+        )
+        orig.status = 'Reversed'
+        orig.save(update_fields=['status'])
+        return Response({
+            'original': VoucherSerializer(orig).data,
+            'reversal': VoucherSerializer(rev).data,
+        }, status=201)
 
 
 class DepreciationAssetViewSet(viewsets.ModelViewSet):

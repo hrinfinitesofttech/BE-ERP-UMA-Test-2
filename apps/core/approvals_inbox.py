@@ -105,15 +105,25 @@ def nesting(user):
 
 
 def quotations(user):
-    from apps.crm.quotation_approval import can_approve
+    from apps.crm.quotation_approval import approval_of, can_approve, find_revision, is_self_quotation, number_of
     default = can_approve(user)
     # a new quotation is saved as "internal_review": that is the state waiting for approval
     waiting = ['internal_review', 'pending_approval', 'submitted']
     for q in model('crm.Quotation').objects.filter(status__in=waiting).order_by('-pk')[:LIMIT]:
-        if not mine(user, find_user(q.sales_person_id, q.sales_person_name), default):
+        rev = find_revision(q)
+        # Skip if this active revision already has a valid approval record (prevents stale "already approved" errors)
+        if rev is not None and approval_of(q, rev):
             continue
-        yield item('quotation', 'Quotation', q, q.quotation_number, q.customer_name, f'₹ {q.grand_total or q.total_amount:,.0f}',
-                   q.sales_person_name, q.date, f'/quotations/{q.pk}/approve/', f'/quotations/{q.pk}/reject/')
+        # Strict maker-checker: nobody sees their own quotation in My Approvals (even admins / CRM head)
+        if is_self_quotation(user, q, rev):
+            continue
+        if not may_decide(user, find_user(q.sales_person_id, q.sales_person_name), default):
+            continue
+        rev_label = f' ({number_of(rev)})' if rev is not None else ''
+        yield item('quotation', 'Quotation', q, f'{q.quotation_number}{rev_label}', q.customer_name,
+                   f'₹ {q.grand_total or q.total_amount:,.0f}',
+                   q.sales_person_name, q.date, f'/quotations/{q.pk}/approve/', f'/quotations/{q.pk}/reject/',
+                   f'/crm/quotations/{q.pk}')
 
 
 def purchase(user):

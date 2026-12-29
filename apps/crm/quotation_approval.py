@@ -11,6 +11,15 @@ NOT_APPROVED = ('This quotation is not approved yet. Ask the CRM & Sales manager
                 'after that it can be sent to the customer.')
 
 
+def is_top_management(department):
+    """True only for executive/top-level management departments — never 'Project Management' or 'Documents Management'."""
+    dept = (department or '').strip().lower()
+    return dept in {
+        'management', 'top management', 'executive', 'director', 'directors',
+        'admin', 'administration', 'founder', 'owner',
+    }
+
+
 def can_approve(user):
     if not user or not user.is_authenticated:
         return False
@@ -19,7 +28,7 @@ def can_approve(user):
         return True
     department = (getattr(user, 'department_name', '') or '').lower()
     role = (getattr(user, 'role_name', '') or '').lower()
-    in_sales = any(word in department for word in ('crm', 'sales', 'management'))
+    in_sales = any(word in department for word in ('crm', 'sales')) or is_top_management(department)
     is_manager = role_type == 'department_manager' or any(word in role for word in ('manager', 'head', 'director'))
     return in_sales and is_manager
 
@@ -28,7 +37,33 @@ def requester_of(quotation):
     return find_user(quotation.sales_person_id, quotation.sales_person_name)
 
 
-def can_decide(user, quotation):
+def is_self_quotation(user, quotation, revision=None):
+    """Maker-checker: nobody may approve or reject a quotation they raised/prepared themselves."""
+    if not user or not user.is_authenticated:
+        return False
+    uid = str(getattr(user, 'id', '') or '').strip()
+    uname = str(getattr(user, 'username', '') or '').strip().lower()
+    ufull = approver_name(user).strip().lower()
+    if uid and str(getattr(quotation, 'sales_person_id', '') or '').strip() == uid:
+        return True
+    sp_name = str(getattr(quotation, 'sales_person_name', '') or '').strip().lower()
+    if sp_name and sp_name in (uname, ufull):
+        return True
+    rev = revision if revision is not None else find_revision(quotation)
+    if isinstance(rev, dict):
+        for key in ('preparedBy', 'prepared_by', 'createdBy', 'created_by'):
+            val = str(rev.get(key) or '').strip().lower()
+            if val and val in (uname, ufull):
+                return True
+    req = requester_of(quotation)
+    if req and str(req.id) == uid:
+        return True
+    return False
+
+
+def can_decide(user, quotation, revision=None):
+    if is_self_quotation(user, quotation, revision):
+        return False
     return may_decide(user, requester_of(quotation), can_approve(user))
 
 

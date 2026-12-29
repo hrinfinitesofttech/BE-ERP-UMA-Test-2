@@ -168,6 +168,50 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     machine_product = str(getattr(quotation, 'machine_product', None) or payload.get('machineProduct') or 'Industrial Fabrication Equipment').strip()
     enquiry_id = str(getattr(quotation, 'enquiry_id', None) or payload.get('enquiryId') or '').strip()
 
+    # Resolve customer address, city, state, pincode and GSTIN from linked Customer / Lead
+    cust_address = str(payload.get('customerAddress') or payload.get('billingAddress') or '').strip()
+    cust_city = str(payload.get('city') or '').strip()
+    cust_state = str(payload.get('state') or '').strip()
+    cust_pincode = str(payload.get('pincode') or '').strip()
+    cust_gstin = str(payload.get('gstin') or payload.get('customerGstin') or '').strip()
+    try:
+        from apps.crm.models import Customer as _Cust, Lead as _Lead
+        cid = str(getattr(quotation, 'customer_id', None) or payload.get('customerId') or '').strip()
+        lid = str(getattr(quotation, 'lead_id', None) or payload.get('leadId') or '').strip()
+        _cust = _Cust.objects.filter(id=cid).first() if cid else None
+        if not _cust and customer_name:
+            _cust = _Cust.objects.filter(company_name__iexact=customer_name).first()
+        _lead = _Lead.objects.filter(id=lid).first() if lid else None
+        if not _lead and lid:
+            _lead = _Lead.objects.filter(lead_no=lid).first()
+        if _cust:
+            cust_address = cust_address or str(_cust.billing_address or _cust.shipping_address or '').strip()
+            cust_city = cust_city or str(_cust.city or '').strip()
+            cust_state = cust_state or str(_cust.state or '').strip()
+            cust_pincode = cust_pincode or str(_cust.pincode or '').strip()
+            cust_gstin = cust_gstin or str(_cust.gstin or '').strip()
+        if _lead:
+            cust_address = cust_address or str(_lead.address or '').strip()
+            cust_city = cust_city or str(_lead.city or '').strip()
+            cust_state = cust_state or str(_lead.state or '').strip()
+            cust_pincode = cust_pincode or str(_lead.pincode or '').strip()
+            cust_gstin = cust_gstin or str(_lead.gstin or '').strip()
+            if machine_product in ('', 'Process Equipment', 'Industrial Process Equipment', 'Industrial Fabrication Equipment') and _lead.machine_type:
+                machine_product = str(_lead.machine_type).strip()
+    except Exception:
+        pass
+    addr_parts = []
+    if cust_address:
+        addr_parts.append(cust_address)
+    low_addr = cust_address.lower()
+    loc_tail = [p for p in [cust_city, cust_state] if p and p.lower() not in low_addr]
+    loc_line = ', '.join(loc_tail)
+    if cust_pincode and cust_pincode not in cust_address:
+        loc_line = f"{loc_line} - {cust_pincode}" if loc_line else cust_pincode
+    if loc_line:
+        addr_parts.append(loc_line)
+    full_cust_address = ', '.join(addr_parts)
+
     # Revisions resolution
     revs = getattr(quotation, 'revisions', None) or payload.get('revisions') or []
     if isinstance(revs, str):
@@ -539,9 +583,15 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         Spacer(1, 1 * mm),
         Paragraph(customer_name, styles['CustomerName']),
         Paragraph(f"Attn: <b>{contact_person}</b>", styles['CardBody']),
+    ]
+    if full_cust_address:
+        left_card.append(Paragraph(f"Address: {full_cust_address}", styles['CardBodyMuted']))
+    if cust_gstin:
+        left_card.append(Paragraph(f"GSTIN: <b>{cust_gstin}</b>", styles['CardBodyMuted']))
+    left_card.extend([
         Paragraph(f"Email: {contact_email or 'N/A'}", styles['CardBodyMuted']),
         Paragraph(f"Phone / Mobile: {contact_mobile or 'N/A'}", styles['CardBodyMuted']),
-    ]
+    ])
 
     right_card = [
         Paragraph("PROPOSAL INFORMATION", styles['CardHeading']),

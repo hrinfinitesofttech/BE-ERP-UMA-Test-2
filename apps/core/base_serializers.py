@@ -102,7 +102,16 @@ class UniversalModelSerializerMixin:
 
             # If model has product_name
             if 'product_name' in model_fields and 'product_name' not in data:
-                data['product_name'] = data.get('productName') or data.get('machine_product') or data.get('machineProduct') or data.get('title') or data.get('requirement_description') or 'Process Equipment'
+                data['product_name'] = (
+                    data.get('productName')
+                    or data.get('machine_type')
+                    or data.get('machineType')
+                    or data.get('machine_product')
+                    or data.get('machineProduct')
+                    or data.get('title')
+                    or data.get('requirement_description')
+                    or 'Process Equipment'
+                )
 
             # If model has machine_product (e.g. Enquiry, Opportunity)
             if 'machine_product' in model_fields and 'machine_product' not in data:
