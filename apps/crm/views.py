@@ -2397,6 +2397,21 @@ Web: www.umatechnofab.com
         import logging
         logger = logging.getLogger(__name__)
 
+        email_backend = str(getattr(settings, 'EMAIL_BACKEND', '') or '')
+        if email_backend.endswith('smtp.EmailBackend') and (
+            not str(getattr(settings, 'EMAIL_HOST_USER', '') or '').strip()
+            or not str(getattr(settings, 'EMAIL_HOST_PASSWORD', '') or '').strip()
+        ):
+            return Response({
+                'success': False,
+                'error': 'SMTP email is not configured on the server yet. Please set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD (Gmail App Password) in the server environment.',
+                'recipient': recipient,
+                'quotationNumber': quotation.quotation_number,
+                'emailStatus': 'failed',
+                'hasPdfAttachment': bool(pdf_bytes),
+                'pdfFilename': pdf_filename,
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             email_msg = EmailMultiAlternatives(
                 subject=subject,
@@ -2447,14 +2462,7 @@ Web: www.umatechnofab.com
             }, status=status.HTTP_200_OK)
         except Exception as e:
             logger.warning(f"SMTP dispatch failed ({e}). Logged dispatch error for quotation.")
-            # Even if SMTP provider encounters an issue, update quotation status to sent so business workflow is not blocked
-            if quotation.status in ['draft', 'approved']:
-                quotation.status = 'sent'
-                try:
-                    quotation.save(update_fields=['status'])
-                except Exception:
-                    pass
-
+            # Never flip quotation status to 'sent' when the email actually failed to dispatch.
             return Response({
                 'success': False,
                 'error': f"Failed to send email to {recipient}: {str(e)}",
