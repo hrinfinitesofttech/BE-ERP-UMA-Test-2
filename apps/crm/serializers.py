@@ -19,6 +19,7 @@ from .models import (
 
 class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer):
     mobile = serializers.CharField(required=False, allow_blank=True, default='')
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True, default='')
     contact_person = serializers.CharField(required=False, allow_blank=True, default='')
     product_name = serializers.CharField(required=False, allow_blank=True, default='')
     expected_delivery = serializers.CharField(required=False, allow_blank=True, allow_null=True, default='')
@@ -148,7 +149,7 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
         # Convert None to empty string for all text fields to avoid DRF null validation errors
         for str_field in [
             'expected_delivery', 'next_follow_up_date', 'remarks', 'address', 'city', 'state',
-            'country', 'pincode', 'industry', 'website', 'gstin', 'designation', 'alt_mobile',
+            'country', 'pincode', 'industry', 'website', 'gstin', 'designation', 'alt_mobile', 'email',
             'whatsapp', 'machine_type', 'capacity', 'application', 'requirement_description',
             'exhibition_id', 'exhibition_name', 'assigned_sales_person_id', 'assigned_sales_person_name'
         ]:

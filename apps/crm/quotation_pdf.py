@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from reportlab.pdfbase import pdfmetrics
@@ -236,9 +237,10 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     rev_date = active_rev.get('date') or date_str
     prepared_by = active_rev.get('preparedBy') or getattr(quotation, 'sales_person_name', None) or 'Sales & Engineering Division'
     approved_by = active_rev.get('approvedBy') or getattr(quotation, 'approved_by', None) or ''
-    payment_terms = active_rev.get('paymentTerms') or '30% Advance, 60% against Proforma Invoice, 10% on dispatch'
-    delivery_time = active_rev.get('deliveryTime') or '6 to 8 Weeks from approval of GA drawing'
-    warranty = active_rev.get('warranty') or '12 Months from commissioning or 18 months from supply'
+    exclusions = str(active_rev.get('exclusions') or payload.get('exclusions') or '').strip()
+    payment_terms = str(active_rev.get('paymentTerms') or active_rev.get('payment_terms') or payload.get('paymentTerms') or payload.get('payment_terms') or '').strip()
+    delivery_time = str(active_rev.get('deliveryTime') or active_rev.get('delivery_time') or payload.get('deliveryTime') or payload.get('delivery_time') or '').strip()
+    warranty = str(active_rev.get('warranty') or payload.get('warranty') or '').strip()
     technical_specs = active_rev.get('technicalSpecs') or 'Strictly compliant with ASME Sec VIII Div 1 / IS 2825 standard fabrication codes.'
     scope_of_supply = active_rev.get('scopeOfSupply') or 'Complete engineering design, raw material procurement, precision fabrication, testing, surface preparation and protective coating.'
     terms_and_conditions = active_rev.get('termsAndConditions') or ''
@@ -794,6 +796,44 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
 
     items_table.setStyle(TableStyle(t_style))
     story.append(items_table)
+    story.append(Spacer(1, 4 * mm))
+
+    # -------------------------------------------------------------
+    # 3B. COMMERCIAL TERMS (Exclusions, Payment Terms, Delivery Time, Warranty)
+    # -------------------------------------------------------------
+    def _safe_pdf_text(val):
+        text = str(val or '').strip()
+        return _xml_escape(text).replace('\n', '<br/>') if text else '—'
+
+    def _term_cell(label, val):
+        return [
+            Paragraph(label, styles['CardHeading']),
+            Spacer(1, 0.8 * mm),
+            Paragraph(_safe_pdf_text(val), styles['CardBody']),
+        ]
+
+    commercial_table = Table(
+        [
+            [_term_cell("EXCLUSIONS", exclusions), _term_cell("PAYMENT TERMS", payment_terms)],
+            [_term_cell("DELIVERY TIME", delivery_time), _term_cell("WARRANTY", warranty)],
+        ],
+        colWidths=[printable_width * 0.50, printable_width * 0.50]
+    )
+    commercial_table.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('BACKGROUND', (0, 0), (-1, -1), c_bg_card),
+        ('BOX', (0, 0), (-1, -1), 0.75, c_border),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, c_border),
+        ('LEFTPADDING', (0, 0), (-1, -1), 8),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+    ]))
+    story.append(KeepTogether([
+        Paragraph("COMMERCIAL TERMS", styles['SectionHeading']),
+        Spacer(1, 1.5 * mm),
+        commercial_table,
+    ]))
     story.append(Spacer(1, 4 * mm))
 
     # -------------------------------------------------------------
