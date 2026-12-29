@@ -10,9 +10,13 @@ fetch and push the data when the hosting server is not allowed to reach eTimeOff
 """
 import json
 import logging
+import os
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from django.db import transaction
@@ -42,18 +46,104 @@ def active_config():
     return configs.exclude(corporate_id__iexact='support').first() or configs.first()
 
 
+def _save_sync_state(config, *, ok, records=0, punches=0, new_logs=0, updated=0, error=''):
+    """Store compact latest sync outcome in PunchMachineConfig.last_record_token (shared across all workers)."""
+    if not config:
+        return
+    try:
+        err = ' '.join(str(error or '').split())[:110]
+        payload = {
+            'ok': bool(ok),
+            'in': int(records or 0),
+            'p': int(punches or 0),
+            'new': int(new_logs or 0),
+            'upd': int(updated or 0),
+            'at': timezone.now().isoformat(timespec='seconds'),
+        }
+        if err:
+            payload['err'] = err
+        raw = json.dumps(payload, separators=(',', ':'))
+        if len(raw) > 255:
+            payload.pop('err', None)
+            raw = json.dumps(payload, separators=(',', ':'))[:255]
+        config.last_record_token = raw
+        config.save(update_fields=['last_record_token', 'updated_at'])
+    except Exception:
+        pass
+
+
+def read_sync_state(config):
+    """Read compact sync outcome dict saved by _save_sync_state, or {}."""
+    if not config or not config.last_record_token:
+        return {}
+    try:
+        data = json.loads(config.last_record_token)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+@contextmanager
+def _sync_lock(blocking=True):
+    """Cross-process file lock so Gunicorn workers, manual sync and auto-sync never overlap on SQLite."""
+    path = os.path.join(tempfile.gettempdir(), 'uma_erp_punch_sync.lock')
+    fh = None
+    acquired = False
+    try:
+        import fcntl  # Linux / VPS
+        fh = open(path, 'a+')
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), flags)
+        acquired = True
+    except ImportError:
+        acquired = True  # Windows dev fallback
+    except BlockingIOError:
+        acquired = False
+    except Exception:
+        acquired = True
+    try:
+        yield acquired
+    finally:
+        if fh is not None:
+            try:
+                if acquired:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 # ------------------------------------------------------------------------------------------------- machine API
 
 def _get(config, endpoint, params):
     query = urllib.parse.urlencode(params, safe='/:_')
-    request = urllib.request.Request(f"{config.base_url.rstrip('/')}/{endpoint}?{query}", headers=config.get_auth_header())
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            data = json.loads(response.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        raise MachineError(f'eTimeOffice rejected the request (HTTP {e.code}). Check Corporate ID, username and password.')
-    except Exception as e:
-        raise MachineError(f'This server cannot reach eTimeOffice: {e}')
+    url = f"{config.base_url.rstrip('/')}/{endpoint}?{query}"
+    headers = config.get_auth_header()
+    last_err = None
+    for attempt in range(2):
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                data = json.loads(response.read().decode('utf-8'))
+            break
+        except urllib.error.HTTPError as e:
+            if e.code >= 500 and attempt == 0:
+                last_err = MachineError(f'eTimeOffice server error (HTTP {e.code}). Retrying...')
+                time.sleep(1.5)
+                continue
+            raise MachineError(f'eTimeOffice rejected the request (HTTP {e.code}). Check Corporate ID, username and password.')
+        except Exception as e:
+            last_err = MachineError(f'This server cannot reach eTimeOffice: {e}')
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise last_err
+    else:
+        raise last_err
     if data.get('Error'):
         raise MachineError(f"eTimeOffice: {data.get('Msg') or 'unknown error'}")
     return data
@@ -227,30 +317,50 @@ def apply(config, start, end, inout, punches, dry_run=False, clean=False, mode='
     clean=True also removes machine-sourced punches / days in the period that the machine does not have
     (for example the made-up rows an older version wrote when the machine could not be reached).
     """
+    empty_response = not inout and not punches
     with transaction.atomic():
         result = _apply(start, end, inout, punches, clean)
         if dry_run:
             transaction.set_rollback(True)
         else:
-            config.last_sync_time = timezone.now()
-            # The machine lists everybody it has for today, punched or not: that is the staff attendance is about.
-            today = timezone.localdate().strftime('%d/%m/%Y')
-            codes = sorted({str(r.get('Empcode') or '').strip() for r in inout if r.get('DateString') == today} - {''})
-            if codes:
-                config.machine_codes = codes
-            config.save(update_fields=['last_sync_time', 'machine_codes', 'updated_at'])
+            # Never bump last_sync_time when eTimeOffice returned 0 day rows AND 0 punches:
+            # otherwise the UI shows a fresh sync timestamp even though nothing arrived.
+            update_fields = ['updated_at']
+            if not empty_response:
+                config.last_sync_time = timezone.now()
+                update_fields.append('last_sync_time')
+                # The machine lists everybody it has for today, punched or not: that is the staff attendance is about.
+                today = timezone.localdate().strftime('%d/%m/%Y')
+                codes = sorted({str(r.get('Empcode') or '').strip() for r in inout if r.get('DateString') == today} - {''})
+                if codes:
+                    config.machine_codes = codes
+                    update_fields.append('machine_codes')
+                config.save(update_fields=update_fields)
+            _save_sync_state(
+                config,
+                ok=not empty_response,
+                records=result['records_fetched'],
+                punches=result['punches_fetched'],
+                new_logs=result['new_logs_saved'],
+                updated=result['attendance_processed'],
+                error='eTimeOffice returned 0 rows for this date range.' if empty_response else '',
+            )
 
     result.update({
         'success': True, 'dry_run': dry_run, 'sync_mode': mode,
+        'empty': empty_response,
         'from_date': start.isoformat(), 'to_date': end.isoformat(),
         'sync_time': timezone.now().isoformat(),
     })
+    if empty_response:
+        result['warning'] = 'eTimeOffice returned 0 day rows and 0 punches — last sync time and existing data were kept unchanged.'
     result['message'] = (
         ('Preview only, nothing saved: ' if dry_run else '')
         + f"{result['records_fetched']} day rows and {result['punches_fetched']} punches from the machine; "
         + f"{result['new_logs_saved']} new punches, {result['attendance_processed']} attendance days updated, "
         + f"{result['employees_created']} new employees."
         + (f" Removed {result['removed_logs']} punches and {result['removed_attendance']} days not on the machine." if clean else '')
+        + (' (0 rows returned — existing data kept.)' if empty_response else '')
     )
     return result
 
@@ -379,17 +489,22 @@ def default_start(config, today):
     return (today.replace(day=1) - timedelta(days=1)).replace(day=1)
 
 
-def sync(config, start=None, end=None, dry_run=False, clean=False, mode='incremental'):
+def sync(config, start=None, end=None, dry_run=False, clean=False, mode='incremental', blocking=True):
     """Fetch from the machine and save. Returns a result dict; never raises for machine problems."""
     today = timezone.localdate()
     end = end or today
     start = start or default_start(config, today)
-    try:
-        inout, punches = fetch_range(config, start, end)
-    except MachineError as e:
-        logger.warning('Punch sync failed: %s', e)
-        return {'success': False, 'error': str(e), 'sync_mode': mode}
-    return apply(config, start, end, inout, punches, dry_run=dry_run, clean=clean, mode=mode)
+    with _sync_lock(blocking=blocking) as acquired:
+        if not acquired:
+            return {'success': False, 'busy': True, 'error': 'Biometric sync is already running.', 'sync_mode': mode}
+        try:
+            inout, punches = fetch_range(config, start, end)
+        except MachineError as e:
+            logger.warning('Punch sync failed: %s', e)
+            if not dry_run:
+                _save_sync_state(config, ok=False, error=str(e))
+            return {'success': False, 'error': str(e), 'sync_mode': mode}
+        return apply(config, start, end, inout, punches, dry_run=dry_run, clean=clean, mode=mode)
 
 
 def rebuild_days_from_logs():

@@ -484,7 +484,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 punch_count = rec.punch_count or (1 if first_in and not last_out else (2 if first_in and last_out else 0))
                 total_hours = float(rec.total_hours or 0.0)
                 late_mins = rec.late_minutes or 0
-                is_missing = rec.is_missing_punch or (bool(first_in) and not bool(last_out))
+                is_missing = rec.is_missing_punch or (selected_date < today and bool(first_in) and not bool(last_out))
                 source = rec.source or 'Biometric System'
                 remarks = rec.remarks or ''
                 is_manual = rec.is_manually_approved
@@ -970,7 +970,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 ot = float(rec.overtime_hours or 0.0)
                 lm = rec.late_minutes or 0
                 status_val = rec.status
-                is_missing = rec.is_missing_punch or (bool(first_in) and not bool(last_out))
+                is_missing = rec.is_missing_punch or (curr_date < today and bool(first_in) and not bool(last_out))
                 punch_count = rec.punch_count or (2 if first_in and last_out else (1 if first_in or last_out else 0))
                 source = rec.source or 'eTimeOffice Machine'
                 remarks = rec.remarks or ''
@@ -2140,8 +2140,8 @@ def run_auto_punch_sync(min_gap_seconds=30):
             if not config:
                 _AUTO_SYNC['last_result'] = {'success': False, 'error': 'No active punch machine configured'}
                 return
-            res = punch_sync.sync(config)
-            _AUTO_SYNC['last_result'] = {k: res.get(k) for k in ('success', 'error', 'message')}
+            res = punch_sync.sync(config, blocking=False)
+            _AUTO_SYNC['last_result'] = {k: res.get(k) for k in ('success', 'error', 'message', 'busy', 'empty')}
         except Exception as e:
             logger.error(f'Auto punch sync failed: {e}')
             _AUTO_SYNC['last_result'] = {'success': False, 'error': str(e)}
@@ -2198,6 +2198,12 @@ class PunchMachineSyncView(APIView):
             data['message'] = 'No active punch machine configuration found.'
             return Response(data)
         last = _AUTO_SYNC['last_result'] or {}
+        stats = punch_sync.read_sync_state(config)
+        # Prefer the DB-shared sync state so every Gunicorn worker reports the same status.
+        if stats:
+            last_error = '' if stats.get('ok', True) else str(stats.get('err') or '')
+        else:
+            last_error = '' if last.get('success', True) else last.get('error', '')
         data.update({
             'configured': True,
             'machine_name': config.machine_name,
@@ -2206,7 +2212,9 @@ class PunchMachineSyncView(APIView):
             'username': config.username,
             'is_active': config.is_active,
             'last_sync_time': config.last_sync_time,
-            'last_error': '' if last.get('success', True) else last.get('error', ''),
+            'last_error': last_error,
+            'last_sync_stats': stats,
+            'sync_running': bool(_AUTO_SYNC.get('running')),
         })
         return Response(data)
 
