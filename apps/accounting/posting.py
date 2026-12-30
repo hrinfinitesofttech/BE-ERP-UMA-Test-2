@@ -237,8 +237,11 @@ def post_expense(e):
     exp = get_ledger(e.category or 'Mics. Exp.', 'Indirect Expenses')
     lines = [(exp, base, 0)]
     if tax > 0:
-        half = (tax / 2).quantize(Decimal('0.01'))
-        lines += [(get_ledger('CGST Input', 'Duties & Taxes'), half, 0), (get_ledger('SGST Input', 'Duties & Taxes'), tax - half, 0)]
+        if dec(getattr(e, 'igst_amount', 0)) > 0:
+            lines.append((get_ledger('IGST Input', 'Duties & Taxes'), tax, 0))
+        else:
+            half = (tax / 2).quantize(Decimal('0.01'))
+            lines += [(get_ledger('CGST Input', 'Duties & Taxes'), half, 0), (get_ledger('SGST Input', 'Duties & Taxes'), tax - half, 0)]
     tds = dec(e.tds_amount)
     lines.append((bank_cash_ledger(e.payment_mode, e.bank_cash_account_name), 0, total - tds))
     if tds > 0:
@@ -273,8 +276,9 @@ def post_journal_entry(j):
         return unpost('JournalEntry', j.pk)
     lines = []
     for l in (j.lines or []):
-        lines.append((_resolve_line_ledger(l), dec(l.get('debitAmount', l.get('debit'))), dec(l.get('creditAmount', l.get('credit'))),
-                      l.get('narration')))
+        dr = l.get('debitAmount') if l.get('debitAmount') is not None else l.get('debit')
+        cr = l.get('creditAmount') if l.get('creditAmount') is not None else l.get('credit')
+        lines.append((_resolve_line_ledger(l), dec(dr), dec(cr), l.get('narration')))
     post_lines('JournalEntry', j.pk, j.voucher_type or 'Journal', j.journal_number, j.journal_date, lines, j.narration)
 
 
@@ -290,14 +294,49 @@ def post_contra(c):
     post_lines('ContraVoucher', c.pk, 'Contra', c.contra_number, c.contra_date, lines, c.narration)
 
 
+def _is_note_interstate(kind, invoice_no):
+    """Determine whether a Credit/Debit note is IGST based on the original invoice."""
+    ref = str(invoice_no or '').strip()
+    if not ref:
+        return False
+    try:
+        from .models import SalesInvoice, PurchaseInvoice
+        if kind == 'sales':
+            inv = SalesInvoice.objects.filter(invoice_number=ref).first() or SalesInvoice.objects.filter(id=ref).first()
+            if inv:
+                ig = dec(inv.igst_amount or inv.igst_total)
+                cg_sg = dec(inv.cgst_amount or inv.cgst_total) + dec(inv.sgst_amount or inv.sgst_total)
+                if ig > 0 and cg_sg == 0:
+                    return True
+                if inv.customer_gstin and not str(inv.customer_gstin).strip().startswith('24') and cg_sg == 0:
+                    return True
+        else:
+            inv = PurchaseInvoice.objects.filter(invoice_number=ref).first() or PurchaseInvoice.objects.filter(id=ref).first()
+            if inv:
+                ig = dec(inv.igst_amount)
+                cg_sg = dec(inv.cgst_amount) + dec(inv.sgst_amount)
+                if ig > 0 and cg_sg == 0:
+                    return True
+                if inv.supplier_gstin and not str(inv.supplier_gstin).strip().startswith('24') and cg_sg == 0:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def post_credit_note(n):
     if _skip(n.status):
         return unpost('CreditNote', n.pk)
     taxable, tax, total = dec(n.taxable_amount), dec(n.tax_amount), dec(n.total_amount)
-    half = (tax / 2).quantize(Decimal('0.01'))
-    lines = [(get_ledger('SALES GST @ 18%', 'Sales Accounts'), taxable, 0)]
+    interstate = _is_note_interstate('sales', n.original_invoice_number)
+    sales_led = get_ledger('SALES INVOICE (OGS)' if interstate else 'SALES GST @ 18%', 'Sales Accounts')
+    lines = [(sales_led, taxable, 0)]
     if tax > 0:
-        lines += [(get_ledger('CGST Output', 'Duties & Taxes'), half, 0), (get_ledger('SGST Output', 'Duties & Taxes'), tax - half, 0)]
+        if interstate:
+            lines.append((get_ledger('IGST Output', 'Duties & Taxes'), tax, 0))
+        else:
+            half = (tax / 2).quantize(Decimal('0.01'))
+            lines += [(get_ledger('CGST Output', 'Duties & Taxes'), half, 0), (get_ledger('SGST Output', 'Duties & Taxes'), tax - half, 0)]
     lines.append((party_ledger('customer', n.customer_id, n.customer_name), 0, total))
     post_lines('CreditNote', n.pk, 'Credit Note', n.credit_note_number, n.credit_note_date, lines, n.reason)
 
@@ -306,11 +345,16 @@ def post_debit_note(n):
     if _skip(n.status):
         return unpost('DebitNote', n.pk)
     taxable, tax, total = dec(n.taxable_amount), dec(n.tax_amount), dec(n.total_amount)
-    half = (tax / 2).quantize(Decimal('0.01'))
+    interstate = _is_note_interstate('purchase', n.original_invoice_number)
+    purch_led = get_ledger('Purchase - GST (OGS)' if interstate else 'Purchase- GST Local', 'Purchase Accounts')
     lines = [(party_ledger('supplier', n.supplier_id, n.supplier_name), total, 0),
-             (get_ledger('Purchase- GST Local', 'Purchase Accounts'), 0, taxable)]
+             (purch_led, 0, taxable)]
     if tax > 0:
-        lines += [(get_ledger('CGST Input', 'Duties & Taxes'), 0, half), (get_ledger('SGST Input', 'Duties & Taxes'), 0, tax - half)]
+        if interstate:
+            lines.append((get_ledger('IGST Input', 'Duties & Taxes'), 0, tax))
+        else:
+            half = (tax / 2).quantize(Decimal('0.01'))
+            lines += [(get_ledger('CGST Input', 'Duties & Taxes'), 0, half), (get_ledger('SGST Input', 'Duties & Taxes'), 0, tax - half)]
     post_lines('DebitNote', n.pk, 'Debit Note', n.debit_note_number, n.debit_note_date, lines, n.reason)
 
 

@@ -279,6 +279,68 @@ class PurchaseInvoiceViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         })
 
 
+def _recompute_sales_invoice_paid(inv_ref):
+    ref = str(inv_ref or '').strip()
+    if not ref or ref.lower() in ('direct advance payment', 'direct payment', 'advance', 'direct_advance'):
+        return
+    inv = (SalesInvoice.objects.filter(invoice_number=ref).first()
+           or SalesInvoice.objects.filter(id=ref).first())
+    if not inv:
+        return
+    skip = {'draft', 'cancelled', 'canceled', 'rejected', 'void'}
+    refs = {inv.invoice_number, inv.id}
+    paid = 0.0
+    for r in CustomerReceipt.objects.filter(sales_invoice_number__in=refs):
+        if (r.status or '').strip().lower() in skip:
+            continue
+        paid += float(r.amount or r.amount_paid or 0.0) + float(r.tds_deducted_by_customer or 0.0)
+    grand = float(inv.grand_total or 0.0)
+    inv.paid_amount = round(paid, 2)
+    inv.outstanding_amount = max(0.0, round(grand - paid, 2))
+    if grand > 0 and inv.outstanding_amount <= 0.01:
+        inv.payment_status = 'Paid'
+        inv.status = 'Paid'
+    elif paid > 0:
+        inv.payment_status = 'Partially Paid'
+        inv.status = 'Partially Paid'
+    else:
+        inv.payment_status = 'Unpaid'
+        if (inv.status or '') in ('Paid', 'Partially Paid'):
+            inv.status = 'Approved'
+    inv.save()
+
+
+def _recompute_purchase_invoice_paid(inv_ref):
+    ref = str(inv_ref or '').strip()
+    if not ref or ref.lower() in ('direct payment', 'direct advance payment', 'advance'):
+        return
+    inv = (PurchaseInvoice.objects.filter(invoice_number=ref).first()
+           or PurchaseInvoice.objects.filter(id=ref).first())
+    if not inv:
+        return
+    skip = {'draft', 'cancelled', 'canceled', 'rejected', 'void'}
+    refs = {inv.invoice_number, inv.id}
+    paid = 0.0
+    for p in SupplierPayment.objects.filter(purchase_invoice_number__in=refs):
+        if (p.status or '').strip().lower() in skip:
+            continue
+        paid += float(p.amount or 0.0) + float(p.tds_amount or 0.0)
+    grand = float(inv.grand_total or 0.0)
+    inv.paid_amount = round(paid, 2)
+    inv.outstanding_amount = max(0.0, round(grand - paid, 2))
+    if grand > 0 and inv.outstanding_amount <= 0.01:
+        inv.payment_status = 'Paid'
+        inv.status = 'Paid'
+    elif paid > 0:
+        inv.payment_status = 'Partially Paid'
+        inv.status = 'Partially Paid'
+    else:
+        inv.payment_status = 'Unpaid'
+        if (inv.status or '') in ('Paid', 'Partially Paid'):
+            inv.status = 'Posted'
+    inv.save()
+
+
 class CustomerReceiptViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     queryset = CustomerReceipt.objects.all().order_by('-id')
     serializer_class = CustomerReceiptSerializer
@@ -288,20 +350,19 @@ class CustomerReceiptViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         receipt = serializer.save()
-        if receipt.sales_invoice_number and receipt.sales_invoice_number not in ['Direct Advance Payment', 'Direct Payment']:
-            inv = SalesInvoice.objects.filter(invoice_number=receipt.sales_invoice_number).first() or \
-                  SalesInvoice.objects.filter(id=receipt.sales_invoice_number).first()
-            if inv:
-                amt = float(receipt.amount or receipt.amount_paid or 0.0)
-                inv.paid_amount = float(inv.paid_amount or 0.0) + amt
-                inv.outstanding_amount = max(0.0, float(inv.grand_total) - inv.paid_amount)
-                if inv.outstanding_amount <= 0.0:
-                    inv.payment_status = 'Paid'
-                    inv.status = 'Paid'
-                else:
-                    inv.payment_status = 'Partially Paid'
-                    inv.status = 'Partially Paid'
-                inv.save()
+        _recompute_sales_invoice_paid(receipt.sales_invoice_number)
+
+    def perform_update(self, serializer):
+        old_ref = getattr(serializer.instance, 'sales_invoice_number', '')
+        receipt = serializer.save()
+        _recompute_sales_invoice_paid(old_ref)
+        if receipt.sales_invoice_number != old_ref:
+            _recompute_sales_invoice_paid(receipt.sales_invoice_number)
+
+    def perform_destroy(self, instance):
+        inv_ref = instance.sales_invoice_number
+        super().perform_destroy(instance)
+        _recompute_sales_invoice_paid(inv_ref)
 
 
 class SupplierPaymentViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -313,20 +374,19 @@ class SupplierPaymentViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         payment = serializer.save()
-        if payment.purchase_invoice_number:
-            inv = PurchaseInvoice.objects.filter(invoice_number=payment.purchase_invoice_number).first() or \
-                  PurchaseInvoice.objects.filter(id=payment.purchase_invoice_number).first()
-            if inv:
-                amt = float(payment.amount or 0.0) + float(payment.tds_amount or 0.0)   # cash + TDS withheld both settle the bill
-                inv.paid_amount = float(inv.paid_amount or 0.0) + amt
-                inv.outstanding_amount = max(0.0, float(inv.grand_total) - inv.paid_amount)
-                if inv.outstanding_amount <= 0.0:
-                    inv.payment_status = 'Paid'
-                    inv.status = 'Paid'
-                else:
-                    inv.payment_status = 'Partially Paid'
-                    inv.status = 'Partially Paid'
-                inv.save()
+        _recompute_purchase_invoice_paid(payment.purchase_invoice_number)
+
+    def perform_update(self, serializer):
+        old_ref = getattr(serializer.instance, 'purchase_invoice_number', '')
+        payment = serializer.save()
+        _recompute_purchase_invoice_paid(old_ref)
+        if payment.purchase_invoice_number != old_ref:
+            _recompute_purchase_invoice_paid(payment.purchase_invoice_number)
+
+    def perform_destroy(self, instance):
+        inv_ref = instance.purchase_invoice_number
+        super().perform_destroy(instance)
+        _recompute_purchase_invoice_paid(inv_ref)
 
 
 class JournalEntryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):

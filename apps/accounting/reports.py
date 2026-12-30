@@ -173,8 +173,17 @@ def balance_sheet(fy=None, _pl=None):
     fixed_items = _items(rows, nature='FixedAssets')
     invest_items = _items(rows, nature='Investments')
     ca_groups = OrderedDict()
+    covered_ca = set()
     for gname in ('Loans & Advances (Asset)', 'Sundry Debtors', 'Cash-in-hand', 'Bank Accounts', 'Tax Receivables', 'Manufacturing WIP & FG'):
         ca_groups[gname] = _items(rows, group=gname)
+        for r in rows:
+            if gname in r['path']:
+                covered_ca.add(r['id'])
+    # Include any custom sub-groups or ledgers placed directly under Current Assets (avoid silent omission)
+    for r in rows:
+        if r['nature'] == 'CurrentAssets' and r['id'] not in covered_ca and r['name'] != OPENING_STOCK and 'Stock-in-hand' not in r['path']:
+            gkey = r['group'] or 'Other Current Assets'
+            ca_groups.setdefault(gkey, []).append({'name': r['name'], 'amount': f(r['closing']), 'group': r['group']})
     ca_total = closing_stock + sum(Decimal(str(i['amount'])) for v in ca_groups.values() for i in v)
     loans_total = sum(Decimal(str(i['amount'])) for i in loan_items)
     cl_total = sum(Decimal(str(i['amount'])) for i in cl_items)
