@@ -1756,9 +1756,11 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if not valid_trans:
             return trans_resp
 
-        reason = request.data.get('reason') or request.data.get('rejectionReason') or request.data.get('rejection_reason') or 'Commercial or technical discrepancy'
+        reason = str(request.data.get('reason') or request.data.get('rejectionReason') or request.data.get('rejection_reason') or 'Commercial or technical discrepancy').strip()
         quotation.status = 'rejected'
         quotation.rejection_reason = reason
+        quotation.approved_by = ''
+        quotation.approved_at = None
 
         revisions = list(quotation.revisions or [])
         if revisions:
@@ -1766,8 +1768,10 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             matched_idx = next((i for i, r in enumerate(revisions) if isinstance(r, dict) and number_of(r).lower() == target_no.lower()), len(revisions) - 1)
             revisions[matched_idx]['status'] = 'rejected'
             revisions[matched_idx]['rejectionReason'] = reason
+            revisions[matched_idx].pop('approvedBy', None)
+            revisions[matched_idx].pop('approvedAt', None)
         quotation.revisions = revisions
-        quotation.save(update_fields=['status', 'rejection_reason', 'revisions'])
+        quotation.save(update_fields=['status', 'rejection_reason', 'approved_by', 'approved_at', 'revisions'])
 
         log_approval_audit(user_info, 'REJECT', 'CRM', 'Quotation', quotation.id, reason)
         return Response(QuotationSerializer(quotation).data, status=status.HTTP_200_OK)
@@ -1813,7 +1817,14 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 return Response({'error': 'Quotation is already rejected.'}, status=status.HTTP_400_BAD_REQUEST)
             if approval_of(quotation, revision):
                 return Response({'error': 'Cannot reject an already approved quotation.'}, status=status.HTTP_400_BAD_REQUEST)
-            quotation.rejection_reason = request.data.get('reason') or request.data.get('rejectionReason') or ''
+            quotation.approved_by = ''
+            quotation.approved_at = None
+            quotation.rejection_reason = str(
+                request.data.get('reason')
+                or request.data.get('rejectionReason')
+                or request.data.get('rejection_reason')
+                or ''
+            ).strip()
         elif new_status.lower() in ('draft', 'internal_review', 'pending_approval'):
             # Requesting approval / resetting a revision clears stale header approval flags so the active revision is checked cleanly.
             quotation.approved_by = ''
@@ -1836,6 +1847,12 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
                 if new_status.lower() == 'approved':
                     r['approvedBy'] = quotation.approved_by
                     r['approvedAt'] = quotation.approved_at.isoformat() if quotation.approved_at else ''
+                    r.pop('rejectionReason', None)
+                elif new_status.lower() == 'rejected':
+                    r.pop('approvedBy', None)
+                    r.pop('approvedAt', None)
+                    if quotation.rejection_reason:
+                        r['rejectionReason'] = quotation.rejection_reason
                 elif new_status.lower() in ('draft', 'internal_review', 'pending_approval'):
                     r.pop('approvedBy', None)
                     r.pop('approvedAt', None)
@@ -1846,6 +1863,12 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if new_status.lower() == 'approved':
                 revisions[-1]['approvedBy'] = quotation.approved_by
                 revisions[-1]['approvedAt'] = quotation.approved_at.isoformat() if quotation.approved_at else ''
+                revisions[-1].pop('rejectionReason', None)
+            elif new_status.lower() == 'rejected':
+                revisions[-1].pop('approvedBy', None)
+                revisions[-1].pop('approvedAt', None)
+                if quotation.rejection_reason:
+                    revisions[-1]['rejectionReason'] = quotation.rejection_reason
         quotation.revisions = revisions
         quotation.save(update_fields=list(dict.fromkeys(update_fields)))
         return Response(QuotationSerializer(quotation).data)

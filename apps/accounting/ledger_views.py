@@ -74,12 +74,20 @@ class LedgerEntrySerializer(serializers.ModelSerializer):
 
 class VoucherSerializer(serializers.ModelSerializer):
     line_details = serializers.SerializerMethodField()
+    is_reversed = serializers.SerializerMethodField()
+    is_reversal = serializers.SerializerMethodField()
 
     class Meta:
         model = Voucher
         fields = ['id', 'voucher_no', 'voucher_type', 'voucher_date', 'reference', 'narration',
-                  'lines', 'line_details', 'total_amount', 'status', 'created_by', 'created_at']
-        read_only_fields = ['voucher_no', 'total_amount', 'created_at', 'line_details']
+                  'lines', 'line_details', 'total_amount', 'status', 'is_reversed', 'is_reversal', 'created_by', 'created_at']
+        read_only_fields = ['voucher_no', 'total_amount', 'created_at', 'line_details', 'is_reversed', 'is_reversal']
+
+    def get_is_reversed(self, obj):
+        return (obj.status or '').strip().lower() == 'reversed'
+
+    def get_is_reversal(self, obj):
+        return str(obj.narration or '').startswith('Reversal of ')
 
     def get_line_details(self, obj):
         lmap = getattr(self, '_ledger_map', None)
@@ -241,7 +249,35 @@ class DayBookView(APIView):
         if q:
             qs = qs.filter(Q(voucher_no__icontains=q) | Q(ledger__name__icontains=q) | Q(narration__icontains=q))
         qs = qs.order_by('-voucher_date', '-id')[:1000]
-        return Response([{**LedgerEntrySerializer(e).data} for e in qs])
+        entries = list(qs)
+        v_ids = {
+            int(e.source_id) for e in entries
+            if e.source_type == 'Voucher' and str(e.source_id or '').isdigit()
+        }
+        v_meta = {}
+        if v_ids:
+            for row in Voucher.objects.filter(pk__in=v_ids).values('id', 'status', 'narration'):
+                st = (row['status'] or 'Posted').strip()
+                is_revd = st.lower() == 'reversed'
+                is_revl = str(row['narration'] or '').startswith('Reversal of ')
+                v_meta[row['id']] = {
+                    'voucher_status': 'Reversed' if is_revd else ('Reversal' if is_revl else st),
+                    'is_reversed': is_revd,
+                    'is_reversal': is_revl,
+                }
+        out = []
+        for e in entries:
+            data = LedgerEntrySerializer(e).data
+            if e.source_type == 'Voucher' and str(e.source_id or '').isdigit():
+                meta = v_meta.get(int(e.source_id))
+                if meta:
+                    data.update(meta)
+            else:
+                data.setdefault('voucher_status', 'Posted')
+                data.setdefault('is_reversed', False)
+                data.setdefault('is_reversal', False)
+            out.append(data)
+        return Response(out)
 
 
 class VoucherViewSet(viewsets.ModelViewSet):
@@ -267,22 +303,44 @@ class VoucherViewSet(viewsets.ModelViewSet):
         vt = serializer.validated_data.get('voucher_type', 'Journal')
         no = self._next_no(vt)
         total = sum(Decimal(str(l.get('debit') or 0)) for l in serializer.validated_data['lines'])
-        serializer.save(voucher_no=no, total_amount=total, created_by=getattr(self.request.user, 'username', ''))
+        voucher = serializer.save(voucher_no=no, total_amount=total, created_by=getattr(self.request.user, 'username', ''))
+        posting.post_voucher(voucher)
+        try:
+            from erp_backend import response_cache
+            response_cache.tables_changed(['accounting_voucher', 'accounting_ledgerentry', 'accounting_ledger'])
+        except Exception:
+            pass
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
-        voucher = self.get_object()
+        voucher = Voucher.objects.select_for_update().filter(pk=kwargs.get('pk')).first()
+        if not voucher:
+            voucher = self.get_object()
         if str(voucher.voucher_no).startswith('DEP-'):
             return Response({'error': 'System depreciation vouchers cannot be edited.'}, status=400)
         if (voucher.status or '').lower() == 'reversed':
             return Response({'error': 'A reversed voucher cannot be edited. Create a new voucher instead.'}, status=400)
         if (voucher.narration or '').startswith('Reversal of '):
             return Response({'error': 'A reversal voucher cannot be edited for audit integrity.'}, status=400)
-        return super().update(request, *args, **kwargs)
+        partial = kwargs.pop('partial', False)
+        serializer = self.get_serializer(voucher, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        lines = serializer.validated_data.get('lines', voucher.lines)
+        total = sum(Decimal(str(l.get('debit') or 0)) for l in lines)
+        updated = serializer.save(lines=lines, total_amount=total)
+        posting.post_voucher(updated)
+        try:
+            from erp_backend import response_cache
+            response_cache.tables_changed(['accounting_voucher', 'accounting_ledgerentry', 'accounting_ledger'])
+        except Exception:
+            pass
+        return Response(VoucherSerializer(updated).data)
 
     def perform_update(self, serializer):
         lines = serializer.validated_data.get('lines', serializer.instance.lines)
         total = sum(Decimal(str(l.get('debit') or 0)) for l in lines)
-        serializer.save(total_amount=total)
+        updated = serializer.save(lines=lines, total_amount=total)
+        posting.post_voucher(updated)
 
     def destroy(self, request, *args, **kwargs):
         voucher = self.get_object()
@@ -302,6 +360,8 @@ class VoucherViewSet(viewsets.ModelViewSet):
             return Response({'error': 'System depreciation vouchers cannot be reversed here.'}, status=400)
         if (orig.status or '').lower() == 'reversed':
             return Response({'error': f'{orig.voucher_no} is already reversed.'}, status=400)
+        if (orig.narration or '').startswith('Reversal of '):
+            return Response({'error': 'A reversal voucher cannot be reversed again.'}, status=400)
         reason = str(request.data.get('reason') or '').strip()[:250]
         rev_date = _parse(request.data.get('reversal_date'), date.today())
         rev_lines = [
@@ -328,6 +388,12 @@ class VoucherViewSet(viewsets.ModelViewSet):
         )
         orig.status = 'Reversed'
         orig.save(update_fields=['status'])
+        posting.post_voucher(rev)
+        try:
+            from erp_backend import response_cache
+            response_cache.tables_changed(['accounting_voucher', 'accounting_ledgerentry', 'accounting_ledger'])
+        except Exception:
+            pass
         return Response({
             'original': VoucherSerializer(orig).data,
             'reversal': VoucherSerializer(rev).data,

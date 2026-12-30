@@ -170,7 +170,7 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
                     or data.get('machineType')
                     or data.get('requirement_description')
                     or data.get('notes')
-                    or 'Industrial Process Equipment'
+                    or ''
                 )
             if not data.get('lead_no'):
                 data['lead_no'] = data.get('leadNumber') or data.get('id') or f"LEAD-{int(datetime.now().timestamp())}"

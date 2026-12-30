@@ -179,26 +179,30 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         from apps.crm.models import Customer as _Cust, Lead as _Lead
         cid = str(getattr(quotation, 'customer_id', None) or payload.get('customerId') or '').strip()
         lid = str(getattr(quotation, 'lead_id', None) or payload.get('leadId') or '').strip()
-        _cust = _Cust.objects.filter(id=cid).first() if cid else None
-        if not _cust and customer_name:
-            _cust = _Cust.objects.filter(company_name__iexact=customer_name).first()
         _lead = _Lead.objects.filter(id=lid).first() if lid else None
         if not _lead and lid:
             _lead = _Lead.objects.filter(lead_no=lid).first()
-        if _cust:
-            cust_address = cust_address or str(_cust.billing_address or _cust.shipping_address or '').strip()
-            cust_city = cust_city or str(_cust.city or '').strip()
-            cust_state = cust_state or str(_cust.state or '').strip()
-            cust_pincode = cust_pincode or str(_cust.pincode or '').strip()
-            cust_gstin = cust_gstin or str(_cust.gstin or '').strip()
-        if _lead:
-            cust_address = cust_address or str(_lead.address or '').strip()
-            cust_city = cust_city or str(_lead.city or '').strip()
-            cust_state = cust_state or str(_lead.state or '').strip()
-            cust_pincode = cust_pincode or str(_lead.pincode or '').strip()
-            cust_gstin = cust_gstin or str(_lead.gstin or '').strip()
-            if machine_product in ('', 'Process Equipment', 'Industrial Process Equipment', 'Industrial Fabrication Equipment') and _lead.machine_type:
-                machine_product = str(_lead.machine_type).strip()
+        _cust = _Cust.objects.filter(id=cid).first() if cid else None
+        # Use ONE cohesive address source (Lead or Customer) so fields from two records are never mixed
+        lead_has_addr = bool(_lead and any(str(x or '').strip() for x in (_lead.address, _lead.city, _lead.state, _lead.pincode)))
+        if not _cust and not lead_has_addr and customer_name:
+            _cust = _Cust.objects.filter(company_name__iexact=customer_name).first()
+        cust_has_addr = bool(_cust and any(str(x or '').strip() for x in (_cust.billing_address, _cust.shipping_address, _cust.city, _cust.state, _cust.pincode)))
+        if not any((cust_address, cust_city, cust_state, cust_pincode)):
+            if lead_has_addr:
+                cust_address = str(_lead.address or '').strip()
+                cust_city = str(_lead.city or '').strip()
+                cust_state = str(_lead.state or '').strip()
+                cust_pincode = str(_lead.pincode or '').strip()
+            elif cust_has_addr:
+                cust_address = str(_cust.billing_address or _cust.shipping_address or '').strip()
+                cust_city = str(_cust.city or '').strip()
+                cust_state = str(_cust.state or '').strip()
+                cust_pincode = str(_cust.pincode or '').strip()
+        if not cust_gstin:
+            cust_gstin = str((_lead.gstin if (_lead and _lead.gstin) else '') or (_cust.gstin if (_cust and _cust.gstin) else '') or '').strip()
+        if _lead and machine_product in ('', 'Process Equipment', 'Industrial Process Equipment', 'Industrial Fabrication Equipment') and _lead.machine_type:
+            machine_product = str(_lead.machine_type).strip()
     except Exception:
         pass
     addr_parts = []

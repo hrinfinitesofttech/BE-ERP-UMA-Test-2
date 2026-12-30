@@ -329,19 +329,23 @@ class GoodsReceiptNoteSerializer(UniversalModelSerializerMixin, serializers.Mode
                         data['supplier_address'] = s.address
             except Exception:
                 pass
-        if not data.get('supplier_id') and data.get('supplier_name'):
-            try:
-                import re as _re
-                from apps.purchase.models import Supplier
-                sname = str(data.get('supplier_name') or '').strip()
-                s = Supplier.objects.filter(name__iexact=sname).first()
-                if s:
-                    data['supplier_id'] = s.id
-                else:
+        if not data.get('supplier_id'):
+            import re as _re
+            sname = str(data.get('supplier_name') or '').strip()
+            if sname:
+                try:
+                    from apps.purchase.models import Supplier
+                    s = Supplier.objects.filter(name__iexact=sname).first()
+                    if s:
+                        data['supplier_id'] = s.id
+                    else:
+                        slug = _re.sub(r'[^A-Z0-9]+', '-', sname.upper()).strip('-')[:36] or 'UNKNOWN'
+                        data['supplier_id'] = f'SUP-MANUAL-{slug}'
+                except Exception:
                     slug = _re.sub(r'[^A-Z0-9]+', '-', sname.upper()).strip('-')[:36] or 'UNKNOWN'
                     data['supplier_id'] = f'SUP-MANUAL-{slug}'
-            except Exception:
-                pass
+            else:
+                data['supplier_id'] = 'SUP-MANUAL-UNKNOWN'
         if not data.get('supplier_name'):
             data['supplier_name'] = 'Valued Supplier'
         if not data.get('po_number') and data.get('po_id'):
