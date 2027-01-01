@@ -530,6 +530,38 @@ def _items(inv):
     return both_cases(inv.items if isinstance(inv.items, list) else [])
 
 
+def _purchase_gst_values(i):
+    """Return (taxable, cgst, sgst, igst, total) for a PurchaseInvoice, recovering split tax for older bills where cgst/sgst/igst were stored as 0."""
+    taxable = dec(i.taxable_amount or getattr(i, 'subtotal', 0))
+    cgst = dec(i.cgst_amount)
+    sgst = dec(i.sgst_amount)
+    igst = dec(i.igst_amount)
+    total = dec(i.grand_total)
+    if cgst + sgst + igst <= 0:
+        # Try item-level split first
+        items = _items(i)
+        ic = sum((dec(it.get('cgstAmount') or it.get('cgst')) for it in items if isinstance(it, dict)), ZERO)
+        isg = sum((dec(it.get('sgstAmount') or it.get('sgst')) for it in items if isinstance(it, dict)), ZERO)
+        iig = sum((dec(it.get('igstAmount') or it.get('igst')) for it in items if isinstance(it, dict)), ZERO)
+        if ic + isg + iig > 0:
+            cgst, sgst, igst = ic, isg, iig
+        else:
+            item_tax = sum((dec(it.get('taxAmount') or it.get('gstAmount')) for it in items if isinstance(it, dict)), ZERO)
+            diff_tax = (total - taxable) if (total > taxable > 0) else ZERO
+            tot_tax = dec(getattr(i, 'tax_amount', 0) or getattr(i, 'tax_total', 0)) or item_tax or diff_tax
+            if tot_tax > 0:
+                gstin = str(i.supplier_gstin or '').strip()
+                interstate = len(gstin) >= 2 and gstin[:2].isdigit() and gstin[:2] != '24'
+                if interstate:
+                    igst = tot_tax
+                else:
+                    half = (tot_tax / 2).quantize(Decimal('0.01'))
+                    cgst, sgst = half, tot_tax - half
+    if taxable <= 0 and total > (cgst + sgst + igst):
+        taxable = total - (cgst + sgst + igst)
+    return float(taxable), float(cgst), float(sgst), float(igst), float(total)
+
+
 def gst_registers(period):
     y, m = int(period[:4]), int(period[5:7])
     first, last = date(y, m, 1), month_end(period)
@@ -539,9 +571,13 @@ def gst_registers(period):
                  'taxable': float(dec(i.taxable_amount or i.subtotal)), 'cgst': float(dec(i.cgst_amount or i.cgst_total)), 'sgst': float(dec(i.sgst_amount or i.sgst_total)),
                  'igst': float(dec(i.igst_amount or i.igst_total)), 'total': float(dec(i.grand_total)), 'type': 'B2B' if (i.customer_gstin or '').strip() else 'B2C', 'items': _items(i)}
                 for i in sales]
-    in_rows = [{'invoiceNo': i.invoice_number, 'vendorInvoice': i.vendor_invoice_number, 'date': i.invoice_date.isoformat(), 'party': i.supplier_name, 'gstin': i.supplier_gstin or '',
-                'taxable': float(dec(i.taxable_amount)), 'cgst': float(dec(i.cgst_amount)), 'sgst': float(dec(i.sgst_amount)), 'igst': float(dec(i.igst_amount)),
-                'total': float(dec(i.grand_total)), 'itcEligible': True} for i in purch]
+    in_rows = []
+    for i in purch:
+        taxable, cgst, sgst, igst, total = _purchase_gst_values(i)
+        in_rows.append({'invoiceNo': i.invoice_number, 'vendorInvoice': i.vendor_invoice_number, 'date': i.invoice_date.isoformat(),
+                        'party': i.supplier_name, 'gstin': i.supplier_gstin or '',
+                        'taxable': taxable, 'cgst': cgst, 'sgst': sgst, 'igst': igst,
+                        'total': total, 'itcEligible': True})
     return out_rows, in_rows
 
 
@@ -646,8 +682,15 @@ class FinanceReportView(APIView):
                 qs = qs.filter(**{f: request.query_params[k]})
         if request.query_params.get('deposited') in ('true', 'false'):
             qs = qs.filter(deposited=request.query_params['deposited'] == 'true')
-        rows = [{'entryNo': e.entry_no, 'date': e.entry_date.isoformat(), 'section': e.section, 'party': e.party_name, 'pan': e.party_pan, 'base': float(e.base_amount), 'rate': float(e.rate),
-                 'tds': float(e.tds_amount), 'source': f'{e.source_type} {e.source_ref}', 'quarter': e.quarter, 'fy': e.financial_year, 'deposited': e.deposited, 'challan': e.challan_no, 'id': e.pk} for e in qs]
+        rows = []
+        for e in qs:
+            base_d, tds_d, rate_d = dec(e.base_amount), dec(e.tds_amount), dec(e.rate)
+            if base_d > 0 and tds_d > 0:
+                exp = (base_d * rate_d / Decimal('100')).quantize(Decimal('0.01'))
+                if rate_d <= 0 or abs(exp - tds_d) > max(Decimal('2'), tds_d * Decimal('0.25')):
+                    rate_d = (tds_d * Decimal('100') / base_d).quantize(Decimal('0.01'))
+            rows.append({'entryNo': e.entry_no, 'date': e.entry_date.isoformat(), 'section': e.section, 'party': e.party_name, 'pan': e.party_pan, 'base': float(base_d), 'rate': float(rate_d),
+                         'tds': float(tds_d), 'source': f'{e.source_type} {e.source_ref}', 'quarter': e.quarter, 'fy': e.financial_year, 'deposited': e.deposited, 'challan': e.challan_no, 'id': e.pk})
         payable = LedgerEntry.objects.filter(ledger__name__iexact='TDS Payable').aggregate(d=Sum('debit'), c=Sum('credit'))
         return Response({'rows': rows, 'totals': {'tds': round(sum(r['tds'] for r in rows), 2), 'deposited': round(sum(r['tds'] for r in rows if r['deposited']), 2),
                                                     'pending': round(sum(r['tds'] for r in rows if not r['deposited']), 2)},

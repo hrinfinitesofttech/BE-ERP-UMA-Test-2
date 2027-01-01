@@ -314,14 +314,17 @@ def _recompute_purchase_invoice_paid(inv_ref):
     ref = str(inv_ref or '').strip()
     if not ref or ref.lower() in ('direct payment', 'direct advance payment', 'advance'):
         return
-    inv = (PurchaseInvoice.objects.filter(invoice_number=ref).first()
-           or PurchaseInvoice.objects.filter(id=ref).first())
+    inv = (PurchaseInvoice.objects.filter(invoice_number__iexact=ref).first()
+           or PurchaseInvoice.objects.filter(id__iexact=ref).first()
+           or PurchaseInvoice.objects.filter(vendor_invoice_number__iexact=ref).first())
     if not inv:
         return
     skip = {'draft', 'cancelled', 'canceled', 'rejected', 'void'}
-    refs = {inv.invoice_number, inv.id}
+    match_q = Q(purchase_invoice_number__iexact=inv.invoice_number) | Q(purchase_invoice_number__iexact=inv.id)
+    if inv.vendor_invoice_number:
+        match_q |= Q(purchase_invoice_number__iexact=inv.vendor_invoice_number)
     paid = 0.0
-    for p in SupplierPayment.objects.filter(purchase_invoice_number__in=refs):
+    for p in SupplierPayment.objects.filter(match_q):
         if (p.status or '').strip().lower() in skip:
             continue
         paid += float(p.amount or 0.0) + float(p.tds_amount or 0.0)
@@ -339,6 +342,11 @@ def _recompute_purchase_invoice_paid(inv_ref):
         if (inv.status or '') in ('Paid', 'Partially Paid'):
             inv.status = 'Posted'
     inv.save()
+    try:
+        from erp_backend import response_cache
+        response_cache.tables_changed(['accounting_purchaseinvoice', 'accounting_supplierpayment'])
+    except Exception:
+        pass
 
 
 class CustomerReceiptViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):

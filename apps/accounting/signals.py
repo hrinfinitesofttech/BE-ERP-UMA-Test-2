@@ -85,30 +85,8 @@ def _grn_amount(grn):
 
 
 def sync_request_from_grn(grn, **kw):
-    """Store accepts goods -> Accounts is told a payable is coming (only if no bill exists yet)."""
-    if kw.get('raw'):
-        return
-    if (grn.status or '').lower() not in ('accepted', 'received', 'completed', 'approved'):
-        return
-    if (grn.qc_status or '').lower() == 'fail':
-        return
-    amt = _grn_amount(grn)
-    if amt <= 0:
-        return
-    if PurchaseInvoice.objects.filter(grn_number=grn.grn_number).exists():
-        return
-    req = PaymentRequest.objects.filter(source_type='GRN', source_ref=grn.grn_number).first()
-    if req and req.status in ('Paid', 'Rejected'):
-        return
-    if req is None:
-        req = PaymentRequest(request_no=_next_request_no(), source_type='GRN', source_ref=grn.grn_number,
-                             department='Store', status='Pending', requested_by=grn.received_by or 'Store')
-    req.po_number = grn.po_number or ''
-    req.supplier_id = grn.supplier_id
-    req.supplier_name = grn.supplier_name
-    req.amount = amt
-    req.description = f'Goods received (GRN {grn.grn_number}) - bill/payment due'
-    req.save()
+    """A GRN alone is not payable — Accounts only creates a payment request once a vendor bill (PurchaseInvoice) is booked."""
+    return
 
 
 def _iso_date(v):
