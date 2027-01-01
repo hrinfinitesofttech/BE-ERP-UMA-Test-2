@@ -401,12 +401,20 @@ def calc_tds(section, amount, party_pan='', party_type='Supplier', party_id='', 
 
 def sync_tds_entry(source_type, source_ref, on, section, rate, amount_tds, base, party_type, party_id, party_name, party_pan):
     existing = TDSEntry.all_objects.filter(source_type=source_type, source_ref=source_ref).first()
-    if dec(amount_tds) <= 0 or not section:
+    tds_dec = dec(amount_tds)
+    base_dec = dec(base)
+    if tds_dec <= 0 or not section:
         if existing and not existing.deposited:
             existing.delete()
         return None
+    rate_dec = dec(rate)
+    # Keep TDS register rate consistent if user manually overrode TDS amount (e.g. 2,000 on 1,18,000 instead of 20% = 23,600)
+    if base_dec > 0:
+        expected = (base_dec * rate_dec / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if rate_dec <= 0 or abs(expected - tds_dec) > max(Decimal('2'), tds_dec * Decimal('0.25')):
+            rate_dec = (tds_dec * Decimal('100') / base_dec).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     fields = dict(entry_date=on, section=section, party_type=party_type, party_id=str(party_id or ''), party_name=party_name, party_pan=party_pan or '',
-                  base_amount=dec(base), rate=rate or 0, tds_amount=dec(amount_tds), financial_year=fy_code(on), quarter=quarter_of(on))
+                  base_amount=base_dec, rate=rate_dec, tds_amount=tds_dec, financial_year=fy_code(on), quarter=quarter_of(on))
     if existing:
         for k, v in fields.items():
             setattr(existing, k, v)

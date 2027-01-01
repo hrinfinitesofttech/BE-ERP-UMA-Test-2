@@ -342,7 +342,7 @@ class BankAccountSerializer(serializers.ModelSerializer):
     accountName = serializers.CharField(source='account_name', required=False, allow_blank=True)
     accountType = serializers.CharField(source='account_type', required=False, default='Current')
     bankName = serializers.CharField(source='bank_name', required=False)
-    accountNumber = serializers.CharField(source='account_number', required=False)
+    accountNumber = serializers.CharField(source='account_number', required=False, allow_blank=True)
     ifscCode = serializers.CharField(source='ifsc_code', required=False, allow_blank=True)
     branch = serializers.CharField(required=False, allow_blank=True)
     branchName = serializers.CharField(source='branch_name', required=False, allow_blank=True)
@@ -354,7 +354,10 @@ class BankAccountSerializer(serializers.ModelSerializer):
     class Meta:
         model = BankAccount
         fields = '__all__'
-        extra_kwargs = {'id': {'required': False}}
+        extra_kwargs = {
+            'id': {'required': False},
+            'account_number': {'required': False, 'allow_blank': True},
+        }
 
 
 class ContraVoucherSerializer(serializers.ModelSerializer):

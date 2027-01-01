@@ -429,20 +429,43 @@ class BankAccountViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         req_id = serializer.validated_data.get('id') or self.request.data.get('id')
-        if not req_id:
-            count = BankAccount.all_objects.count() + 1
-            req_id = f"BANK-{count:02d}"
+        if not req_id or BankAccount.all_objects.filter(id=req_id).exists():
+            # Pick next free BANK-NN across all rows (including soft-deleted) so PK never collides
+            import re as _re
+            used_nums = [
+                int(m.group(1))
+                for bid in BankAccount.all_objects.values_list('id', flat=True)
+                for m in [_re.match(r'^BANK-(\d+)$', str(bid or ''), _re.I)]
+                if m
+            ]
+            nxt = (max(used_nums) + 1) if used_nums else 1
+            req_id = f"BANK-{nxt:02d}"
+            while BankAccount.all_objects.filter(id=req_id).exists():
+                nxt += 1
+                req_id = f"BANK-{nxt:02d}"
 
         opening = serializer.validated_data.get('opening_balance', 0)
         current = serializer.validated_data.get('current_balance', opening)
+        acc_type = str(serializer.validated_data.get('account_type') or 'Current')
         acc_name = serializer.validated_data.get('account_name') or serializer.validated_data.get('bank_name', '')
+        acc_num = str(serializer.validated_data.get('account_number') or '').strip()
+        if not acc_num and 'cash' in acc_type.lower():
+            acc_num = 'CASH'
 
-        serializer.save(
+        bank = serializer.save(
             id=req_id,
             account_name=acc_name,
+            account_number=acc_num,
             opening_balance=opening,
             current_balance=current,
         )
+        # Ensure a matching Ledger exists so Receipts, Contra, and Journals can post to it immediately
+        try:
+            from . import posting
+            grp = 'Cash-in-hand' if 'cash' in acc_type.lower() else 'Bank Accounts'
+            posting.get_ledger(bank.account_name or bank.bank_name, grp)
+        except Exception:
+            pass
 
 
 class ContraVoucherViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
@@ -475,6 +498,26 @@ class FixedAssetViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     search_fields = ['asset_code', 'asset_name', 'category', 'location']
     filterset_fields = ['category', 'status', 'depreciation_method']
+
+    def update(self, request, *args, **kwargs):
+        from decimal import Decimal
+        asset = self.get_object()
+        new_book = request.data.get('current_book_value', request.data.get('currentBookValue'))
+        new_accum = request.data.get('accumulated_depreciation', request.data.get('accumulatedDepreciation'))
+        if new_book is not None:
+            try:
+                if Decimal(str(new_book)) < 0:
+                    return Response({'error': 'Current book value cannot be negative (depreciation exceeds remaining book value).'}, status=400)
+            except Exception:
+                return Response({'error': 'Invalid current book value.'}, status=400)
+        if new_accum is not None:
+            try:
+                cost = Decimal(str(request.data.get('purchase_cost', request.data.get('purchaseCost', asset.purchase_cost)) or 0))
+                if cost > 0 and Decimal(str(new_accum)) > cost:
+                    return Response({'error': f'Accumulated depreciation cannot exceed purchase cost (₹{cost}).'}, status=400)
+            except Exception:
+                return Response({'error': 'Invalid accumulated depreciation.'}, status=400)
+        return super().update(request, *args, **kwargs)
 
 
 class AccountingDashboardMetricsView(APIView):
