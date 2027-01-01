@@ -58,7 +58,14 @@ class SalaryStructureViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        return qs if _admin(self.request.user) else qs.filter(employee_id=self.request.user.id)
+        if not _admin(self.request.user):
+            qs = qs.filter(employee_id=self.request.user.id)
+        p = self.request.query_params
+        if p.get('status'):
+            qs = qs.filter(status__iexact=p['status'])
+        if p.get('employee_id') or p.get('employeeId'):
+            qs = qs.filter(employee_id=p.get('employee_id') or p.get('employeeId'))
+        return qs
 
     def _guard(self, request):
         if not _admin(request.user):
@@ -185,14 +192,43 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     search_fields = ['payroll_number', 'employee_name', 'department', 'month_year']
     filterset_fields = ['status', 'month_year', 'period_ym', 'financial_year', 'employee_id', 'payment_status']
 
+    def _period_qs(self, period):
+        from django.db.models import Q
+        y, m = eng.parse_period(period)
+        lbl = eng.period_label(y, m)
+        return PayrollRecord.objects.filter(Q(period_ym=period) | (Q(period_ym='') & Q(month_year__iexact=lbl)))
+
     def get_queryset(self):
         user = self.request.user
         if not user or not user.is_authenticated:
             return PayrollRecord.objects.none()
+        from django.db.models import Q
         qs = PayrollRecord.objects.all().order_by('-period_ym', 'employee_name')
-        if _admin(user):
-            return qs
-        return qs.filter(employee_id=user.id).exclude(status='Draft')  # everyone else: own slips, never drafts
+        if not _admin(user):
+            qs = qs.filter(employee_id=user.id).exclude(status='Draft')  # everyone else: own slips, never drafts
+        p = self.request.query_params
+        period = p.get('period_ym') or p.get('period')
+        if period:
+            try:
+                y, m = eng.parse_period(period)
+                ym = f'{y}-{m:02d}'
+                lbl = eng.period_label(y, m)
+                qs = qs.filter(Q(period_ym=ym) | (Q(period_ym='') & Q(month_year__iexact=lbl)))
+            except ValueError:
+                qs = qs.filter(period_ym=period)
+        if p.get('month_year'):
+            qs = qs.filter(month_year__iexact=p['month_year'])
+        if p.get('status'):
+            qs = qs.filter(status__iexact=p['status'])
+        if p.get('employee_id') or p.get('employeeId'):
+            qs = qs.filter(employee_id=p.get('employee_id') or p.get('employeeId'))
+        if p.get('financial_year'):
+            qs = qs.filter(financial_year=p['financial_year'])
+        if p.get('payment_status'):
+            qs = qs.filter(payment_status__iexact=p['payment_status'])
+        if p.get('department'):
+            qs = qs.filter(department__iexact=p['department'])
+        return qs
 
     def _guard(self, request):
         if not _admin(request.user):
@@ -224,8 +260,9 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         period = request.data.get('period') or request.data.get('monthYear') or request.data.get('month_year')
         ids = request.data.get('employeeIds') or request.data.get('employee_ids') or None
         dry = bool(request.data.get('dryRun') or request.data.get('dry_run'))
+        actor = getattr(request.user, 'username', '') or ''
         try:
-            res = eng.calculate_month(period, ids, dry_run=dry)
+            res = eng.calculate_month(period, ids, dry_run=dry, actor=actor)
         except ValueError as e:
             return Response({'error': str(e)}, status=400)
         if not dry:
@@ -252,12 +289,36 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         g = lambda *k: next((request.data[x] for x in k if x in request.data), None)
         try:
             oe, od, tds = g('otherEarnings', 'other_earnings'), g('otherDeductions', 'other_deductions'), g('tdsDeduction', 'tds_deduction')
+            loan_ov = g('loanAdvanceRecovery', 'loan_advance_recovery')
+            defer_loan = bool(g('deferLoan', 'defer_loan'))
             if oe is not None:
                 rec.other_earnings = max(Decimal('0'), eng.r2(oe))
             if od is not None:
                 rec.other_deductions = max(Decimal('0'), eng.r2(od))
             if tds is not None:
                 rec.tds_deduction = max(Decimal('0'), eng.r2(tds))
+            if defer_loan:
+                rec.loan_advance_recovery = Decimal('0')
+                rec.advance_recovery = Decimal('0')
+                rec.due_loan_recovery = Decimal('0')
+                rec.rasan_recovery = Decimal('0')
+                rec.loan_recovery_detail = []
+            elif loan_ov is not None:
+                new_loan = max(Decimal('0'), eng.r2(loan_ov))
+                old_loan = eng.D(rec.loan_advance_recovery)
+                rec.loan_advance_recovery = new_loan
+                if new_loan == 0:
+                    rec.advance_recovery = Decimal('0')
+                    rec.due_loan_recovery = Decimal('0')
+                    rec.rasan_recovery = Decimal('0')
+                    rec.loan_recovery_detail = []
+                elif old_loan > 0 and rec.loan_recovery_detail:
+                    ratio = new_loan / old_loan
+                    scaled = []
+                    for item in rec.loan_recovery_detail:
+                        scaled.append({**item, 'amount': float(eng.r2(eng.D(item.get('amount')) * ratio))})
+                    rec.loan_recovery_detail = scaled
+                    rec.due_loan_recovery = new_loan
         except Exception:
             return Response({'error': 'Amounts must be numbers.'}, status=400)
         if g('remarks') is not None:
@@ -267,14 +328,19 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         return Response(PayrollRecordSerializer(rec).data)
 
     # ------------------------------------------------------------- workflow
+    def _approve_perm_check(self, request, rec):
+        from apps.core.approval_routes import find_user, refusal
+        return refusal(request.user, find_user(rec.employee_id), _admin(request.user),
+                       'Only an authorized approver can approve this payroll.')
+
     @action(detail=True, methods=['post'], url_path='approve')
     def approve_payroll(self, request, pk=None):
-        denied = self._guard(request)
+        rec = self.get_object()
+        denied = self._approve_perm_check(request, rec)
         if denied:
             return denied
-        rec = self.get_object()
         try:
-            eng.approve_record(rec, getattr(request.user, 'username', '') or 'HR')
+            eng.approve_record(rec, getattr(request.user, 'username', '') or 'HR', user_obj=request.user)
         except ValueError as e:
             return Response({'error': str(e)}, status=400)
         rec.refresh_from_db()
@@ -282,16 +348,17 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='approve-month')
     def approve_month(self, request):
-        denied = self._guard(request)
-        if denied:
-            return denied
         period, err = _period_or_400(request)
         if err:
             return err
         ok, failed = 0, []
-        for rec in PayrollRecord.objects.filter(period_ym=period, status='Draft'):
+        for rec in self._period_qs(period).filter(status='Draft'):
+            denied = self._approve_perm_check(request, rec)
+            if denied:
+                failed.append({'employeeId': rec.employee_id, 'employeeName': rec.employee_name, 'error': denied.data.get('error', 'Not permitted')})
+                continue
             try:
-                eng.approve_record(rec, getattr(request.user, 'username', '') or 'HR')
+                eng.approve_record(rec, getattr(request.user, 'username', '') or 'HR', user_obj=request.user)
                 ok += 1
             except ValueError as e:
                 failed.append({'employeeId': rec.employee_id, 'employeeName': rec.employee_name, 'error': str(e)})
@@ -384,7 +451,7 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         period, err = _period_or_400(request)
         if err:
             return err
-        qs = PayrollRecord.objects.filter(period_ym=period)
+        qs = self._period_qs(period)
         tot = qs.aggregate(gross=Sum('gross_earnings'), ded=Sum('total_deductions'), net=Sum('net_salary'), reimb=Sum('reimbursement_amount'),
                            epf=Sum('employer_pf'), eesi=Sum('employer_esi'), pf=Sum('pf_deduction'), esi=Sum('esi_deduction'), pt=Sum('pt_deduction'),
                            tds=Sum('tds_deduction'), loan=Sum('loan_advance_recovery'), ot=Sum('overtime_amount'), ctc=Sum('total_ctc'))
@@ -395,6 +462,23 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             'byStatus': {s: {'count': c, 'net': f(n)} for s, c, n in qs.values_list('status').annotate(c=Count('id'), n=Sum('net_salary'))},
             'byDepartment': [{'department': d['department'] or 'General', 'headcount': d['headcount'], 'net': f(d['net']), 'gross': f(d['gross'])} for d in dept],
         })
+
+    @action(detail=False, methods=['get'], url_path='available-periods')
+    def available_periods(self, request):
+        denied = self._guard(request)
+        if denied:
+            return denied
+        rows = (PayrollRecord.objects.exclude(period_ym='').values('period_ym')
+                .annotate(count=Count('id')).order_by('-period_ym'))
+        out = []
+        for r in rows:
+            try:
+                y, m = eng.parse_period(r['period_ym'])
+                lbl = eng.period_label(y, m)
+            except ValueError:
+                lbl = r['period_ym']
+            out.append({'period': r['period_ym'], 'label': lbl, 'count': r['count']})
+        return Response(out)
 
     @action(detail=False, methods=['get'], url_path='trend')
     def trend(self, request):
@@ -446,7 +530,7 @@ class PayrollRecordViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         last_day = date(y, m, calendar.monthrange(y, m)[1])
         want = (request.query_params.get('location') or '').strip().lower()
 
-        recs = list(PayrollRecord.objects.filter(period_ym=period).order_by('employee_name', 'employee_id'))
+        recs = list(self._period_qs(period).order_by('employee_name', 'employee_id'))
         ids = [r.employee_id for r in recs]
         users = {u.id: u for u in User.objects.filter(id__in=ids)}
         structs = eng.active_structures(last_day)

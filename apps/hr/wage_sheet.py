@@ -141,18 +141,32 @@ def build(month_value, only=None):
     previous = (first.replace(day=1) - date.resolution).strftime('%Y-%m')
     carried = dict(WagePayment.objects.filter(month=previous, balance__lt=0).values_list('employee_id', 'balance'))
     paid = {p.employee_id: p for p in WagePayment.objects.filter(month=month)}
+    from .models import SalaryStructure
+    structs = {}
+    for st in SalaryStructure.objects.filter(status='Active').order_by('effective_from', 'id'):
+        structs[st.employee_id] = st
 
     rows = []
     for user in users:
         profile = profiles.get(user.id)
         figures, days = figures_for(by_employee.get(user.id, []), profile, settings, advances[user.id],
                                     carried.get(user.id, 0), today)
+        st = structs.get(user.id)
+        suggested = 0
+        if st:
+            sg = sum(float(getattr(st, f, 0) or 0) for f in (
+                'basic_salary', 'hra', 'conveyance_allowance', 'medical_allowance',
+                'special_allowance', 'washing_allowance', 'bonus',
+            ))
+            if sg > 0:
+                suggested = round(sg / 30, 2)
         payment = paid.get(user.id)
         if payment:
             figures = {**figures, **payment.figures}
         row = {
             'employee_id': user.id, 'name': user.name or user.username, 'department': user.department_name or '',
             'own_start': profile.shift_start if profile else '', 'own_end': profile.shift_end if profile else '',
+            'suggested_rate': suggested,
             **figures,
             'paid': None if not payment else {'amount': payment.amount_paid, 'date': payment.paid_date, 'mode': payment.mode,
                                               'by': payment.paid_by, 'balance': payment.balance},
@@ -313,6 +327,25 @@ class _AdminOnly(APIView):
 class Sheet(_AdminOnly):
     def get(self, request):
         return Response(build(request.query_params.get('month')))
+
+
+class Export(_AdminOnly):
+    def get(self, request):
+        import csv
+        import io
+        from django.http import HttpResponse
+        data = build(request.query_params.get('month'))
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(['Employee ID', 'Name', 'Department', 'Daily Rate', 'Suggested Rate', 'Present Days', 'Normal Hours', 'OT Hours',
+                    'Total Hours', 'Normal Pay', 'OT Pay', 'Gross', 'Kharchi', 'Deduction', 'Addition', 'Carried', 'To Pay', 'Paid Status'])
+        for r in data['rows']:
+            w.writerow([r['employee_id'], r['name'], r['department'], r['daily_rate'], r.get('suggested_rate', 0), r['present_days'],
+                        r['normal_hours'], r['ot_hours'], r['total_hours'], r['normal_pay'], r['ot_pay'], r['gross'],
+                        r['kharchi'], r['deduction'], r['addition'], r['carried'], r['net'], 'Paid' if r['paid'] else 'Unpaid'])
+        resp = HttpResponse('\ufeff' + buf.getvalue(), content_type='text/csv; charset=utf-8')
+        resp['Content-Disposition'] = f'attachment; filename="wage_sheet_{data["month"]}.csv"'
+        return resp
 
 
 class EmployeeMonth(_AdminOnly):

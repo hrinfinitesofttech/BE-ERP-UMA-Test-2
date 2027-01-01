@@ -55,6 +55,7 @@ urlpatterns = [
     path('punch-machine/auto-sync/', PunchMachineAutoSyncView.as_view(), name='punch-machine-auto-sync'),
     path('company-policy/', CompanyPolicyView.as_view(), name='company-policy'),
     path('wage-sheet/', wage_sheet.Sheet.as_view(), name='wage-sheet'),
+    path('wage-sheet/export/', wage_sheet.Export.as_view(), name='wage-sheet-export'),
     path('wage-sheet/employee/<str:employee_id>/', wage_sheet.EmployeeMonth.as_view(), name='wage-sheet-employee'),
     path('wage-sheet/rates/', wage_sheet.Rates.as_view(), name='wage-sheet-rates'),
     path('wage-sheet/advances/', wage_sheet.Advances.as_view(), name='wage-sheet-advances'),

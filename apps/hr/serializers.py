@@ -428,9 +428,39 @@ class SalaryStructureSerializer(serializers.ModelSerializer):
 
 
 class PayrollRecordSerializer(serializers.ModelSerializer):
+    makerName = serializers.SerializerMethodField()
+    approverName = serializers.SerializerMethodField()
+    paymentVoucherRef = serializers.SerializerMethodField()
+
     class Meta:
         model = PayrollRecord
         fields = '__all__'
+
+    def get_makerName(self, obj):
+        for n in (obj.calc_notes or []):
+            if isinstance(n, str) and n.startswith('Calculated by:'):
+                return n.split(':', 1)[1].strip()
+        return ''
+
+    def get_approverName(self, obj):
+        try:
+            from apps.core.approval_routes import approver_of, find_user, full_name
+            ap = approver_of(find_user(obj.employee_id))
+            if ap:
+                return full_name(ap)
+        except Exception:
+            pass
+        return ''
+
+    def get_paymentVoucherRef(self, obj):
+        if obj.status != 'Paid' and obj.payment_status != 'Paid':
+            return ''
+        try:
+            from apps.accounting.ledger_models import Voucher
+            vno = f'SALPAY-{obj.payroll_number}'
+            return vno if Voucher.objects.filter(voucher_no=vno).exists() else ''
+        except Exception:
+            return ''
 
 
 class EmployeeAdvanceLoanSerializer(serializers.ModelSerializer):

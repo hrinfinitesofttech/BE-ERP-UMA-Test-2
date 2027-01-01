@@ -69,6 +69,81 @@ class LeaveTypeViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     filterset_fields = ['status']
 
 
+def _current_fy(today=None):
+    from datetime import date as _d
+    t = today or _d.today()
+    y = t.year if t.month >= 4 else t.year - 1
+    return f'{y}-{str(y + 1)[2:]}'
+
+
+def _ensure_leave_balance(emp_id, emp_name='', dept='', lt=None, fy=None):
+    """Find (or auto-create) a LeaveBalance row for employee + leave type (matching both '2026-27' & '2026-2027')."""
+    if not emp_id or not lt:
+        return None
+    fy = fy or _current_fy()
+    alt_fy = f'{fy[:4]}-20{fy[-2:]}' if len(fy) == 7 and '-' in fy else fy
+    bal = LeaveBalance.objects.filter(
+        employee_id=emp_id, leave_type_id=lt.id, financial_year__in=[fy, alt_fy]
+    ).order_by('-updated_at').first()
+    if not bal:
+        bal = LeaveBalance.objects.filter(employee_id=emp_id, leave_type_id=lt.id).order_by('-updated_at').first()
+    if not bal:
+        bal = LeaveBalance.objects.filter(employee_id=emp_id, leave_code__iexact=lt.leave_code).order_by('-updated_at').first()
+    if not bal:
+        from decimal import Decimal
+        quota = Decimal(str(lt.annual_quota or 0)).quantize(Decimal('0.1'))
+        if not emp_name:
+            u = User.objects.filter(id=emp_id).first()
+            emp_name = (u.name or f'{u.first_name} {u.last_name}'.strip() or u.username) if u else emp_id
+            dept = dept or (u.department_name if u else '')
+        bid = f'LB-{emp_id}-{lt.leave_code or lt.id}'[:64]
+        bal, _ = LeaveBalance.objects.get_or_create(
+            employee_id=emp_id, leave_type_id=lt.id, financial_year=fy,
+            defaults={
+                'id': bid if not LeaveBalance.objects.filter(id=bid).exists() else f'{bid}-{fy}'[:64],
+                'employee_name': (emp_name or emp_id)[:128],
+                'department': (dept or '')[:128],
+                'leave_code': (lt.leave_code or '')[:32],
+                'leave_name': (lt.leave_name or '')[:128],
+                'total_credited': quota,
+                'used': Decimal('0.0'),
+                'pending_approval': Decimal('0.0'),
+                'available_balance': quota,
+            }
+        )
+    return bal
+
+
+def _seed_leave_balances_for_employee(user_obj, fy=None):
+    if not user_obj:
+        return
+    name = getattr(user_obj, 'name', '') or f'{user_obj.first_name} {user_obj.last_name}'.strip() or user_obj.username
+    dept = getattr(user_obj, 'department_name', '') or ''
+    for lt in LeaveType.objects.filter(status__iexact='Active'):
+        _ensure_leave_balance(user_obj.id, name, dept, lt, fy=fy)
+
+
+def _resolve_leave_type(leave_type_id='', leave_name=''):
+    lt = None
+    if leave_type_id:
+        lt = LeaveType.objects.filter(Q(id=leave_type_id) | Q(leave_code__iexact=leave_type_id)).first()
+    if not lt and leave_name:
+        lt = LeaveType.objects.filter(Q(leave_name__iexact=leave_name) | Q(leave_code__iexact=leave_name)).first()
+    return lt
+
+
+def _holiday_applies_to(holiday, dept_name=''):
+    if not holiday or holiday.is_optional:
+        return False
+    depts = holiday.applicable_departments or []
+    if not depts:
+        return True
+    norm = [str(d or '').strip().lower() for d in depts if str(d or '').strip()]
+    if not norm or any(d in ('all', 'all departments', 'every department') for d in norm):
+        return True
+    return (dept_name or '').strip().lower() in norm
+
+
 class LeaveBalanceViewSet(viewsets.ModelViewSet):
     queryset = LeaveBalance.objects.all().order_by('-id')
     serializer_class = LeaveBalanceSerializer
@@ -81,11 +156,26 @@ class LeaveBalanceViewSet(viewsets.ModelViewSet):
         if not user or not user.is_authenticated:
             return LeaveBalance.objects.none()
         if is_super_admin(user) or is_admin(user):
-            return LeaveBalance.objects.all().order_by('-id')
-        if is_department_manager(user):
+            qs = LeaveBalance.objects.all().order_by('-id')
+        elif is_department_manager(user):
             dept_name = getattr(user, 'department_name', '')
-            return (LeaveBalance.objects.filter(department__iexact=dept_name) if dept_name else LeaveBalance.objects.filter(employee_id=user.id)).order_by('-id')
-        return LeaveBalance.objects.filter(employee_id=user.id).order_by('-id')
+            qs = (LeaveBalance.objects.filter(department__iexact=dept_name) if dept_name else LeaveBalance.objects.filter(employee_id=user.id)).order_by('-id')
+        else:
+            qs = LeaveBalance.objects.filter(employee_id=user.id).order_by('-id')
+        p = self.request.query_params
+        emp_id = p.get('employee_id') or p.get('employeeId')
+        if emp_id:
+            # Auto-seed missing leave balance rows so every employee sees accurate quotas
+            if not qs.filter(employee_id=emp_id).exists() and (is_admin(user) or is_super_admin(user) or str(user.id) == str(emp_id)):
+                u = User.objects.filter(id=emp_id).first()
+                if u:
+                    _seed_leave_balances_for_employee(u)
+            qs = qs.filter(employee_id=emp_id)
+        if p.get('financial_year'):
+            qs = qs.filter(financial_year=p['financial_year'])
+        if p.get('leave_type_id') or p.get('leaveTypeId'):
+            qs = qs.filter(leave_type_id=p.get('leave_type_id') or p.get('leaveTypeId'))
+        return qs
 
 
 def attendance_staff(attended_ids):
@@ -330,7 +420,8 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
 
         holidays = Holiday.objects.filter(
             holiday_date__gte=start_date,
-            holiday_date__lte=end_date
+            holiday_date__lte=end_date,
+            is_optional=False,
         )
         holiday_map = {h.holiday_date.isoformat(): h.holiday_name for h in holidays}
 
@@ -442,7 +533,10 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
 
         today = date.today()
         is_sunday = selected_date.weekday() == weekly_off_weekday()
-        holiday = Holiday.objects.filter(holiday_date=selected_date).first()
+        day_holidays = list(Holiday.objects.filter(holiday_date=selected_date, is_optional=False))
+        company_holiday = next((h for h in day_holidays if _holiday_applies_to(h, '') or not (h.applicable_departments or [])), None)
+        if not company_holiday and day_holidays:
+            company_holiday = next((h for h in day_holidays if any(str(d).strip().lower() in ('all', 'all departments') for d in (h.applicable_departments or []))), None)
 
         mappings = {
             m.employee_id: m.machine_emp_code
@@ -470,14 +564,31 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         late_count = 0
         half_day_count = 0
         leave_count = 0
+        holiday_count = 0
+        weekly_off_count = 0
+        expected_count = 0
         missing_punch_count = 0
 
         for emp in all_employees:
             rec = records_map.get(emp.id)
             leave = leaves_map.get(emp.id)
             machine_code = mappings.get(emp.id, '')
+            emp_holiday = next((h for h in day_holidays if _holiday_applies_to(h, emp.department_name or '')), None)
+            worked_on_holiday = False
 
-            if rec:
+            if emp_holiday:
+                status_val = 'Holiday'
+                first_in = (rec.first_in or rec.check_in) if rec else ''
+                last_out = (rec.last_out or rec.check_out) if rec else ''
+                punch_count = (rec.punch_count or (1 if first_in and not last_out else (2 if first_in and last_out else 0))) if rec else 0
+                total_hours = float(rec.total_hours or 0.0) if rec else 0.0
+                late_mins = 0
+                is_missing = False
+                worked_on_holiday = bool(rec and (first_in or last_out))
+                source = (rec.source if rec else 'System') or 'System'
+                remarks = f'{emp_holiday.holiday_name} (Worked on Holiday)' if worked_on_holiday else emp_holiday.holiday_name
+                is_manual = bool(rec.is_manually_approved) if rec else False
+            elif rec:
                 status_val = rec.status
                 first_in = rec.first_in or rec.check_in
                 last_out = rec.last_out or rec.check_out
@@ -498,17 +609,6 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 is_missing = False
                 source = 'Leave System'
                 remarks = f"Approved Leave: {leave.leave_name}"
-                is_manual = False
-            elif holiday:
-                status_val = 'Holiday'
-                first_in = ''
-                last_out = ''
-                punch_count = 0
-                total_hours = 0.0
-                late_mins = 0
-                is_missing = False
-                source = 'System'
-                remarks = holiday.holiday_name
                 is_manual = False
             elif is_sunday:
                 status_val = 'Weekly Off'
@@ -533,17 +633,24 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 remarks = 'No biometric punch recorded' if selected_date <= today else ''
                 is_manual = False
 
-            if status_val == 'Present':
-                present_count += 1
-            elif status_val == 'Late':
-                late_count += 1
-                present_count += 1
-            elif status_val == 'Half Day':
-                half_day_count += 1
-            elif status_val in ['On Leave', 'Half Day Leave']:
-                leave_count += 1
-            elif status_val == 'Absent':
-                absent_count += 1
+            if status_val == 'Holiday':
+                holiday_count += 1
+            elif status_val == 'Weekly Off':
+                weekly_off_count += 1
+            else:
+                if status_val != 'Upcoming':
+                    expected_count += 1
+                if status_val == 'Present':
+                    present_count += 1
+                elif status_val == 'Late':
+                    late_count += 1
+                    present_count += 1
+                elif status_val == 'Half Day':
+                    half_day_count += 1
+                elif status_val in ['On Leave', 'Half Day Leave']:
+                    leave_count += 1
+                elif status_val == 'Absent':
+                    absent_count += 1
 
             if is_missing:
                 missing_punch_count += 1
@@ -568,6 +675,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 'lateMinutes': late_mins,
                 'isMissingPunch': is_missing,
                 'isManuallyApproved': is_manual,
+                'workedOnHoliday': worked_on_holiday,
                 'source': source,
                 'remarks': remarks,
                 'attendanceRecordId': rec.id if rec else None,
@@ -576,6 +684,11 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         return Response({
             'date': selected_date.isoformat(),
             'totalEmployees': all_employees.count(),
+            'expectedCount': expected_count,
+            'isHoliday': bool(company_holiday) or (holiday_count > 0 and holiday_count == len(items)),
+            'holidayName': company_holiday.holiday_name if company_holiday else (day_holidays[0].holiday_name if day_holidays and holiday_count == len(items) else ''),
+            'holidayCount': holiday_count,
+            'weeklyOffCount': weekly_off_count,
             'presentCount': present_count,
             'lateCount': late_count,
             'absentCount': absent_count,
@@ -624,7 +737,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             records_by_emp.setdefault(r.employee_id, {})[r.date.isoformat()] = r
         all_employees = attendance_staff(records_by_emp)
 
-        holidays = {h.holiday_date.isoformat(): h.holiday_name for h in Holiday.objects.filter(holiday_date__gte=start_date, holiday_date__lte=end_date)}
+        holidays = {h.holiday_date.isoformat(): h.holiday_name for h in Holiday.objects.filter(holiday_date__gte=start_date, holiday_date__lte=end_date, is_optional=False)}
 
         leaves = LeaveRequest.objects.filter(status='Approved', from_date__lte=end_date, to_date__gte=start_date)
         leaves_by_emp = {}
@@ -665,7 +778,12 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                 l = emp_leaves.get(d_str)
                 h = holidays.get(d_str)
 
-                if r:
+                if h and not (r and r.status == 'Weekly Off'):
+                    status_short = 'H'
+                    hol_count += 1
+                    if r:
+                        tot_hours += float(r.total_hours or 0.0)
+                elif r:
                     status_short = 'P'
                     if r.status == 'Late' or (r.late_minutes and r.late_minutes > 0):
                         status_short = 'L'
@@ -789,7 +907,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
             if w.employee_id in ids:
                 counts[w.employee_id]['wfh'] += (min(w.to_date, end) - max(w.from_date, start)).days + 1
         off = weekly_off_weekday()
-        holidays = set(Holiday.objects.filter(holiday_date__gte=start, holiday_date__lte=end).values_list('holiday_date', flat=True))
+        holidays = set(Holiday.objects.filter(holiday_date__gte=start, holiday_date__lte=end, is_optional=False).values_list('holiday_date', flat=True))
         for l in LeaveRequest.objects.filter(status='Approved', from_date__lte=end, to_date__gte=start):
             if l.employee_id not in ids:
                 continue
@@ -893,7 +1011,8 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
         # Preload Holidays
         holidays = Holiday.objects.filter(
             holiday_date__gte=start_date,
-            holiday_date__lte=end_date
+            holiday_date__lte=end_date,
+            is_optional=False,
         )
         holiday_map = {h.holiday_date: h.holiday_name for h in holidays}
 
@@ -1196,11 +1315,20 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if not user or not user.is_authenticated:
             return LeaveRequest.objects.none()
         if is_super_admin(user) or is_admin(user):
-            return LeaveRequest.objects.all().order_by('-id')
-        if is_department_manager(user):
+            qs = LeaveRequest.objects.all().order_by('-id')
+        elif is_department_manager(user):
             dept_name = getattr(user, 'department_name', '')
-            return (LeaveRequest.objects.filter(department__iexact=dept_name) if dept_name else LeaveRequest.objects.filter(employee_id=user.id)).order_by('-id')
-        return LeaveRequest.objects.filter(employee_id=user.id).order_by('-id')
+            qs = (LeaveRequest.objects.filter(department__iexact=dept_name) if dept_name else LeaveRequest.objects.filter(employee_id=user.id)).order_by('-id')
+        else:
+            qs = LeaveRequest.objects.filter(employee_id=user.id).order_by('-id')
+        p = self.request.query_params
+        if p.get('status'):
+            qs = qs.filter(status__iexact=p['status'])
+        if p.get('employee_id') or p.get('employeeId'):
+            qs = qs.filter(employee_id=p.get('employee_id') or p.get('employeeId'))
+        if p.get('leave_type_id') or p.get('leaveTypeId'):
+            qs = qs.filter(leave_type_id=p.get('leave_type_id') or p.get('leaveTypeId'))
+        return qs
 
     def get_object(self):
         lookup_url_kwarg = self.lookup_url_kwarg or self.lookup_field
@@ -1285,7 +1413,7 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         else:
             curr = from_dt
             working_days_count = 0
-            holidays = set(Holiday.objects.filter(holiday_date__gte=from_dt, holiday_date__lte=to_dt).values_list('holiday_date', flat=True))
+            holidays = set(Holiday.objects.filter(holiday_date__gte=from_dt, holiday_date__lte=to_dt, is_optional=False).values_list('holiday_date', flat=True))
             while curr <= to_dt:
                 if curr.weekday() != weekly_off_weekday() and curr not in holidays:
                     working_days_count += 1
@@ -1297,31 +1425,33 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
 
         data['number_of_days'] = calculated_days
 
-        # 3. Leave type & balance check
-        lt_id = data.get('leaveTypeId') or data.get('leave_type_id') or 'LT-01'
-        lt = LeaveType.objects.filter(id=lt_id).first() or LeaveType.objects.filter(leave_code=lt_id).first()
+        # 3. Leave type & balance check (always resolve LT id & auto-seed balance if missing)
+        lt_id = data.get('leaveTypeId') or data.get('leave_type_id') or ''
+        lt_name = data.get('leaveName') or data.get('leave_name') or ''
+        lt = _resolve_leave_type(lt_id, lt_name) or LeaveType.objects.filter(status__iexact='Active').first()
         if lt:
             data['leave_type_id'] = lt.id
             data['leave_name'] = lt.leave_name
         else:
-            data['leave_name'] = data.get('leaveName') or data.get('leave_name') or 'Casual Leave'
+            data['leave_name'] = lt_name or 'Casual Leave'
 
-        # Check balance
-        bal = LeaveBalance.objects.filter(employee_id=emp_id, leave_type_id=data.get('leave_type_id')).first()
-        if bal:
+        bal = _ensure_leave_balance(emp_id, emp_name, dept, lt)
+        if bal and float(bal.total_credited or 0) > 0:
             if float(bal.available_balance) < calculated_days:
                 return Response({
                     'error': f"Insufficient leave balance for {bal.leave_name}. Available: {bal.available_balance} days, Requested: {calculated_days} days."
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        leave = serializer.save()
+        from django.db import transaction
+        with transaction.atomic():
+            serializer = self.get_serializer(data=data)
+            serializer.is_valid(raise_exception=True)
+            leave = serializer.save()
 
-        # Update pending balance
-        if bal:
-            bal.pending_approval = float(bal.pending_approval) + calculated_days
-            bal.recalculate()
+            if bal:
+                from decimal import Decimal
+                bal.pending_approval = Decimal(str(bal.pending_approval or 0)) + Decimal(str(calculated_days))
+                bal.recalculate()
 
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
@@ -1340,22 +1470,34 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if denied:
             return denied
 
-        leave.status = 'Approved'
-        approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
-        leave.approved_by = approver_name
-        leave.approved_date = timezone.now().date()
-        remarks = request.data.get('remarks') or request.data.get('managerRemarks') or request.data.get('manager_remarks') or ''
-        if remarks:
-            leave.manager_remarks = remarks
-        leave.save()
+        if (leave.status or '').lower() != 'pending':
+            return Response({'error': f'Leave request is already {leave.status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Deduct from LeaveBalance
-        bal = LeaveBalance.objects.filter(employee_id=leave.employee_id, leave_type_id=leave.leave_type_id).first()
-        if bal:
-            num = float(leave.number_of_days)
-            bal.pending_approval = max(0.0, float(bal.pending_approval) - num)
-            bal.used = float(bal.used) + num
-            bal.recalculate()
+        from django.db import transaction
+        from decimal import Decimal
+        with transaction.atomic():
+            leave = LeaveRequest.objects.select_for_update().get(pk=leave.pk)
+            if (leave.status or '').lower() != 'pending':
+                return Response({'error': f'Leave request is already {leave.status}.'}, status=status.HTTP_400_BAD_REQUEST)
+            leave.status = 'Approved'
+            approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
+            leave.approved_by = approver_name
+            leave.approved_date = timezone.now().date()
+            remarks = request.data.get('remarks') or request.data.get('managerRemarks') or request.data.get('manager_remarks') or ''
+            if remarks:
+                leave.manager_remarks = remarks
+            lt = _resolve_leave_type(leave.leave_type_id, leave.leave_name)
+            if lt and not leave.leave_type_id:
+                leave.leave_type_id = lt.id
+            leave.save()
+
+            # Deduct from LeaveBalance (auto-create if missing)
+            bal = _ensure_leave_balance(leave.employee_id, leave.employee_name, leave.department, lt)
+            if bal:
+                num = Decimal(str(leave.number_of_days or 0))
+                bal.pending_approval = max(Decimal('0.0'), Decimal(str(bal.pending_approval or 0)) - num)
+                bal.used = Decimal(str(bal.used or 0)) + num
+                bal.recalculate()
 
         # Update attendance records for each working day in the range
         from datetime import timedelta
@@ -1394,21 +1536,31 @@ class LeaveRequestViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         if denied:
             return denied
 
-        leave.status = 'Rejected'
-        approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
-        leave.approved_by = approver_name
-        leave.approved_date = timezone.now().date()
-        remarks = request.data.get('remarks') or request.data.get('managerRemarks') or request.data.get('manager_remarks') or ''
-        if remarks:
-            leave.manager_remarks = remarks
-        leave.save()
+        if (leave.status or '').lower() != 'pending':
+            return Response({'error': f'Leave request is already {leave.status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Restore LeaveBalance
-        bal = LeaveBalance.objects.filter(employee_id=leave.employee_id, leave_type_id=leave.leave_type_id).first()
-        if bal:
-            num = float(leave.number_of_days)
-            bal.pending_approval = max(0.0, float(bal.pending_approval) - num)
-            bal.recalculate()
+        from django.db import transaction
+        from decimal import Decimal
+        with transaction.atomic():
+            leave = LeaveRequest.objects.select_for_update().get(pk=leave.pk)
+            leave.status = 'Rejected'
+            approver_name = user.name or f"{user.first_name} {user.last_name}".strip() or user.username
+            leave.approved_by = approver_name
+            leave.approved_date = timezone.now().date()
+            remarks = request.data.get('remarks') or request.data.get('managerRemarks') or request.data.get('manager_remarks') or ''
+            if remarks:
+                leave.manager_remarks = remarks
+            lt = _resolve_leave_type(leave.leave_type_id, leave.leave_name)
+            if lt and not leave.leave_type_id:
+                leave.leave_type_id = lt.id
+            leave.save()
+
+            # Restore LeaveBalance
+            bal = _ensure_leave_balance(leave.employee_id, leave.employee_name, leave.department, lt)
+            if bal:
+                num = Decimal(str(leave.number_of_days or 0))
+                bal.pending_approval = max(Decimal('0.0'), Decimal(str(bal.pending_approval or 0)) - num)
+                bal.recalculate()
 
         return Response(LeaveRequestSerializer(leave).data)
 
@@ -1583,20 +1735,58 @@ class AttendanceRegularizationViewSet(SoftDeleteViewSetMixin, viewsets.ModelView
         if not user or not user.is_authenticated:
             return AttendanceRegularization.objects.none()
         if is_super_admin(user) or is_admin(user):
-            return AttendanceRegularization.objects.all().order_by('-id')
-        if is_department_manager(user):
+            qs = AttendanceRegularization.objects.all().order_by('-date', '-id')
+        elif is_department_manager(user):
             dept_name = getattr(user, 'department_name', '')
-            return (AttendanceRegularization.objects.filter(employee_id__in=User.objects.filter(department_name__iexact=dept_name).values_list('id', flat=True)) if dept_name else AttendanceRegularization.objects.filter(employee_id=user.id)).order_by('-id')
-        return AttendanceRegularization.objects.filter(employee_id=user.id).order_by('-id')
+            qs = (AttendanceRegularization.objects.filter(employee_id__in=User.objects.filter(department_name__iexact=dept_name).values_list('id', flat=True)) if dept_name else AttendanceRegularization.objects.filter(employee_id=user.id)).order_by('-date', '-id')
+        else:
+            qs = AttendanceRegularization.objects.filter(employee_id=user.id).order_by('-date', '-id')
+        p = self.request.query_params
+        if p.get('status'):
+            qs = qs.filter(status__iexact=p['status'])
+        if p.get('employee_id') or p.get('employeeId'):
+            qs = qs.filter(employee_id=p.get('employee_id') or p.get('employeeId'))
+        if p.get('date'):
+            qs = qs.filter(date=p['date'])
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        import uuid
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        user = request.user
+        emp_id = data.get('employee_id') or data.get('employeeId') or user.id
+        if not _is_hr_privileged(user):
+            emp_id = user.id
+        emp = User.objects.filter(id=emp_id).first()
+        emp_name = (emp.name or f'{emp.first_name} {emp.last_name}'.strip() or emp.username) if emp else (user.name or user.username)
+        token = uuid.uuid4().hex[:6].upper()
+        year = timezone.now().year
+        data['id'] = data.get('id') or f'REG-{year}-{token}'
+        data['regularization_no'] = data.get('regularization_no') or data.get('regularizationNo') or f'REG-{year}-{token}'
+        data['employee_id'] = emp_id
+        data['employee_name'] = data.get('employee_name') or data.get('employeeName') or emp_name
+        data['original_status'] = data.get('original_status') or data.get('originalStatus') or 'Absent'
+        data['requested_status'] = data.get('requested_status') or data.get('requestedStatus') or 'Present'
+        data['corrected_check_in'] = data.get('corrected_check_in') or data.get('correctedCheckIn') or ''
+        data['corrected_check_out'] = data.get('corrected_check_out') or data.get('correctedCheckOut') or ''
+        data['status'] = 'Pending'
+        ser = self.get_serializer(data=data)
+        ser.is_valid(raise_exception=True)
+        ser.save()
+        return Response(ser.data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='approve')
     def approve_regularization(self, request, pk=None):
         reg = self.get_object()
         user = request.user
+        if str(user.id) == str(reg.employee_id) and not is_super_admin(user):
+            return Response({'error': 'Self-approval of regularization requests is prohibited.'}, status=status.HTTP_403_FORBIDDEN)
         denied = refusal(user, find_user(reg.employee_id), _is_hr_privileged(user),
                          'You do not have permission to approve regularization requests.')
         if denied:
             return denied
+        if (reg.status or '').lower() != 'pending':
+            return Response({'error': f'Regularization request is already {reg.status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
         reg.status = 'Approved'
         reg.save()
@@ -1634,6 +1824,25 @@ class AttendanceRegularizationViewSet(SoftDeleteViewSetMixin, viewsets.ModelView
                 pass
         att.save()
 
+        return Response(AttendanceRegularizationSerializer(reg).data)
+
+    @action(detail=True, methods=['post'], url_path='reject')
+    def reject_regularization(self, request, pk=None):
+        reg = self.get_object()
+        user = request.user
+        if str(user.id) == str(reg.employee_id) and not is_super_admin(user):
+            return Response({'error': 'Self-action on regularization requests is prohibited.'}, status=status.HTTP_403_FORBIDDEN)
+        denied = refusal(user, find_user(reg.employee_id), _is_hr_privileged(user),
+                         'You do not have permission to reject regularization requests.')
+        if denied:
+            return denied
+        if (reg.status or '').lower() != 'pending':
+            return Response({'error': f'Regularization request is already {reg.status}.'}, status=status.HTTP_400_BAD_REQUEST)
+        remarks = str(request.data.get('remarks') or request.data.get('reason') or '').strip()
+        if remarks:
+            reg.reason = f'{reg.reason} [Rejected: {remarks}]'
+        reg.status = 'Rejected'
+        reg.save()
         return Response(AttendanceRegularizationSerializer(reg).data)
 
 

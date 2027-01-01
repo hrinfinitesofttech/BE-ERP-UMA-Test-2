@@ -317,6 +317,18 @@ def compute_employee(user, struct, ctx, settings, existing=None):
     net = r2(gross + reimb - total_ded)
     if net < 0:
         notes.append(f'Deductions exceed earnings by Rs. {abs(net)} — net pay is negative. Reduce loan EMI / adjustments before approval.')
+    if not struct.pf_applicable:
+        notes.append('PF not applicable on salary structure.')
+    elif basic <= 0:
+        notes.append('PF Rs. 0: earned basic salary is Rs. 0.')
+    if not struct.esi_applicable:
+        notes.append('ESI not applicable on salary structure.')
+    elif D(struct_gross) > D(settings.esi_gross_ceiling):
+        notes.append(f'ESI Rs. 0: structure gross Rs. {r2(struct_gross)} exceeds ceiling Rs. {r2(settings.esi_gross_ceiling)}.')
+    if not struct.pt_applicable:
+        notes.append('PT not applicable on salary structure.')
+    elif st['pt'] == 0:
+        notes.append(f'PT Rs. 0: earned gross Rs. {r2(gross)} is within exempt slab.')
     if not joined and user.joining_date:
         notes.append(f'Joining date "{user.joining_date}" could not be read; full month assumed.')
     if days['not_joined']:
@@ -365,7 +377,7 @@ def eligible_users(employee_ids=None):
     return qs.order_by('id')
 
 
-def calculate_month(period, employee_ids=None, dry_run=False):
+def calculate_month(period, employee_ids=None, dry_run=False, actor=''):
     y, mo = parse_period(period)
     settings = PayrollSettings.load()
     ctx = MonthContext(y, mo, employee_ids)
@@ -387,6 +399,9 @@ def calculate_month(period, employee_ids=None, dry_run=False):
             continue
         fields = compute_employee(user, struct, ctx, settings, rec)
         fields['employee_name'] = name
+        if actor:
+            fields['calc_notes'] = [n for n in (fields.get('calc_notes') or []) if not n.startswith('Calculated by:')]
+            fields['calc_notes'].append(f'Calculated by: {actor}')
         if dry_run:
             results.append({**fields, 'employee_id': user.id, 'status': 'Preview'})
             continue
@@ -422,13 +437,14 @@ def calculate_month(period, employee_ids=None, dry_run=False):
 
 
 def recompute_totals(rec):
-    """After manual adjustments on a Draft: recompute only the totals from the stored components."""
+    """After manual adjustments on a Draft: recompute totals from stored components (including washing & bonus)."""
     settings = PayrollSettings.load()
     struct = SalaryStructure.objects.filter(employee_id=rec.employee_id, status='Active').order_by('-effective_from').first()
     gross = r2(D(rec.basic_salary) + D(rec.hra) + D(rec.conveyance_allowance) + D(rec.medical_allowance) + D(rec.special_allowance)
-               + D(rec.overtime_amount) + D(rec.other_earnings))
+               + D(rec.washing_allowance) + D(rec.bonus) + D(rec.overtime_amount) + D(rec.other_earnings))
     if struct:
-        sg = D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance) + D(struct.special_allowance)
+        sg = (D(struct.basic_salary) + D(struct.hra) + D(struct.conveyance_allowance) + D(struct.medical_allowance)
+              + D(struct.special_allowance) + D(struct.washing_allowance) + D(struct.bonus))
         st = statutory(basic_earned=rec.basic_salary, gross_earned=gross, structure_gross=sg, struct=struct, settings=settings, tds=rec.tds_deduction)
         rec.pf_deduction, rec.esi_deduction, rec.pt_deduction = st['pf_e'], st['esi_e'], st['pt']
         rec.employer_pf, rec.employer_esi = st['pf_r'], st['esi_r']
@@ -437,15 +453,39 @@ def recompute_totals(rec):
                               + D(rec.loan_advance_recovery) + D(rec.other_deductions))
     rec.net_salary = r2(gross + D(rec.reimbursement_amount) - D(rec.total_deductions))
     rec.total_ctc = r2(gross + D(rec.employer_pf) + D(rec.employer_esi))
+    notes = [n for n in (rec.calc_notes or []) if not n.startswith('Deductions exceed earnings')]
+    if rec.net_salary < 0:
+        notes.insert(0, f'Deductions exceed earnings by Rs. {abs(rec.net_salary)} — net pay is negative. Reduce loan EMI / adjustments before approval.')
+    rec.calc_notes = notes
     return rec
 
 
+def maker_of(rec):
+    for n in (rec.calc_notes or []):
+        if isinstance(n, str) and n.startswith('Calculated by:'):
+            return n.split(':', 1)[1].strip()
+    return ''
+
+
+def _has_other_approver(username):
+    from apps.core.rbac_permissions import is_admin
+    return any(
+        u.username != username and is_admin(u)
+        for u in User.objects.filter(is_active=True)
+    )
+
+
 # ----------------------------------------------------------------- workflow
-def approve_record(rec, approver):
+def approve_record(rec, approver, user_obj=None):
     if rec.status != 'Draft':
         raise ValueError(f'Only Draft payroll can be approved (this one is {rec.status}).')
     if D(rec.net_salary) < 0:
         raise ValueError('Net salary is negative — fix deductions first.')
+    maker = maker_of(rec)
+    if maker and approver and maker.lower() == str(approver).lower() and _has_other_approver(maker):
+        from apps.core.rbac_permissions import is_super_admin
+        if not (user_obj and is_super_admin(user_obj) and not maker):
+            raise ValueError(f'Maker-checker: {approver} calculated this payroll, so another authorized approver must approve it.')
     with transaction.atomic():
         for item in (rec.loan_recovery_detail or []):
             ln = EmployeeAdvanceLoan.objects.select_for_update().filter(id=item.get('loanId')).first()
@@ -461,7 +501,9 @@ def approve_record(rec, approver):
         rec.status = 'Approved'
         rec.approved_by = approver
         rec.save()
-    post_month_to_accounts(rec.period_ym)
+    vno = post_month_to_accounts(rec.period_ym)
+    if not vno:
+        log.warning('Payroll approved (%s) but salary journal posting returned empty for %s', rec.payroll_number, rec.period_ym)
     return rec
 
 
@@ -488,13 +530,14 @@ def reopen_record(rec):
 def mark_paid(rec, paid_date, mode, reference, bank_ledger=''):
     if rec.status != 'Approved':
         raise ValueError(f'Only Approved payroll can be paid (this one is {rec.status}).')
-    rec.status = 'Paid'
-    rec.payment_status = 'Paid'
-    rec.paid_date = paid_date
-    rec.payment_mode = mode or 'Bank Transfer'
-    rec.payment_ref = reference or ''
-    rec.save()
-    post_payment_to_accounts(rec, bank_ledger)
+    with transaction.atomic():
+        rec.status = 'Paid'
+        rec.payment_status = 'Paid'
+        rec.paid_date = paid_date
+        rec.payment_mode = mode or 'Bank Transfer'
+        rec.payment_ref = reference or f'SALPAY-{rec.payroll_number}'
+        rec.save()
+        post_payment_to_accounts(rec, bank_ledger)
     return rec
 
 
@@ -541,17 +584,16 @@ def post_month_to_accounts(period_ym):
 
 
 def post_payment_to_accounts(rec, bank_ledger=''):
-    try:
-        from apps.accounting.ledger_models import Voucher
-        from apps.accounting.posting import get_ledger, bank_cash_ledger
-        net = D(rec.net_salary)
-        if net <= 0:
-            return
-        bank = bank_cash_ledger(rec.payment_mode, bank_ledger)
-        pay = get_ledger('Salary Payable', 'Current Liabilities')
-        Voucher.objects.update_or_create(voucher_no=f'SALPAY-{rec.payroll_number}', defaults={
-            'voucher_type': 'Payment', 'voucher_date': rec.paid_date or timezone.localdate(), 'status': 'Posted', 'created_by': 'Payroll',
-            'reference': rec.payment_ref, 'narration': f'Salary paid to {rec.employee_name} for {rec.month_year}', 'total_amount': net,
-            'lines': [{'ledger_id': pay.pk, 'debit': str(net), 'credit': '0'}, {'ledger_id': bank.pk, 'debit': '0', 'credit': str(net)}]})
-    except Exception:
-        log.exception('Salary payment -> accounts posting failed for %s', rec.payroll_number)
+    from apps.accounting.ledger_models import Voucher
+    from apps.accounting.posting import get_ledger, bank_cash_ledger
+    net = D(rec.net_salary)
+    if net <= 0:
+        return ''
+    bank = bank_cash_ledger(rec.payment_mode, bank_ledger)
+    pay = get_ledger('Salary Payable', 'Current Liabilities')
+    vno = f'SALPAY-{rec.payroll_number}'
+    Voucher.objects.update_or_create(voucher_no=vno, defaults={
+        'voucher_type': 'Payment', 'voucher_date': rec.paid_date or timezone.localdate(), 'status': 'Posted', 'created_by': 'Payroll',
+        'reference': rec.payment_ref, 'narration': f'Salary paid to {rec.employee_name} for {rec.month_year} via {bank.name}', 'total_amount': net,
+        'lines': [{'ledger_id': pay.pk, 'debit': str(net), 'credit': '0'}, {'ledger_id': bank.pk, 'debit': '0', 'credit': str(net)}]})
+    return vno

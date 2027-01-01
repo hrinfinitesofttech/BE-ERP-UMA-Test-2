@@ -389,9 +389,9 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 if 'custom_permissions' not in data and 'customPermissions' not in data:
                     data['custom_permissions'] = dept.default_permissions
 
-        # Ensure unique ID to prevent multi-device collision
-        emp_id = data.get('id') or data.get('employee_id') or data.get('employeeId')
-        if not emp_id or User.objects.filter(id=emp_id).exists():
+        # Ensure unique ID to prevent multi-device collision (reject accidental DOC- temp IDs from client)
+        emp_id = str(data.get('id') or data.get('employee_id') or data.get('employeeId') or '').strip()
+        if not emp_id or emp_id.upper().startswith('DOC-') or User.objects.filter(id__iexact=emp_id).exists():
             existing_ids = User.objects.filter(id__startswith='EMP-').values_list('id', flat=True)
             max_num = 0
             for eid in existing_ids:
@@ -403,9 +403,17 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     pass
             data['id'] = f"EMP-{max_num + 1:03d}"
 
-        serializer = self.get_serializer(data=data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
+        from django.db import transaction
+        with transaction.atomic():
+            serializer = self.get_serializer(data=data)
+            serializer.is_valid(raise_exception=True)
+            user_obj = serializer.save()
+            # Seed leave balances immediately for the new employee
+            try:
+                from apps.hr.views import _seed_leave_balances_for_employee
+                _seed_leave_balances_for_employee(user_obj)
+            except Exception:
+                pass
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 

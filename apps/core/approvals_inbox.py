@@ -295,6 +295,47 @@ def history_design(user):
                            'Rejected' if is_rej else 'Approved', reason)
 
 
+def payroll(user):
+    """Pending Draft PayrollRecord rows routed via Approval Setup and maker-checker."""
+    from apps.hr.payroll_engine import maker_of
+    default = is_admin(user)
+    if not (default or routed_ids(user)):
+        return
+    rows = model('hr.PayrollRecord').objects.filter(status='Draft').order_by('-period_ym', 'employee_name')[:LIMIT]
+    for r in rows:
+        maker = maker_of(r)
+        if maker and maker.lower() == (user.username or '').lower():
+            continue
+        if not mine(user, find_user(r.employee_id), default):
+            continue
+        yield item(
+            'payroll', 'Payroll', r, r.payroll_number,
+            f'{r.employee_name} — {r.month_year}',
+            f'Net ₹ {r.net_salary:,.2f} · Paid {r.paid_days:g}d / LOP {r.loss_of_pay_days:g}d',
+            maker or 'HR Payroll', r.processed_date,
+            '' if float(r.net_salary or 0) < 0 else f'/payroll-records/{r.pk}/approve/',
+            f'/hr/payroll-approvals',
+            '/hr/payroll-approvals',
+        )
+
+
+def history_payroll(user):
+    default = is_admin(user)
+    if not (default or routed_ids(user)):
+        return
+    rows = model('hr.PayrollRecord').objects.filter(status__in=['Approved', 'Paid']).order_by('-period_ym', '-pk')[:LIMIT]
+    for r in rows:
+        if not mine(user, find_user(r.employee_id), default):
+            continue
+        yield history_item(
+            'payroll', 'Payroll', r, r.payroll_number,
+            f'{r.employee_name} — {r.month_year}',
+            f'Net ₹ {r.net_salary:,.2f} · {r.status}',
+            r.approved_by or 'HR Payroll', r.paid_date or r.processed_date,
+            'Approved', '', '/hr/payroll-approvals',
+        )
+
+
 def approval_center(user):
     for a in model('integration.ApprovalItem').objects.filter(status__iexact='Pending').order_by('-pk')[:LIMIT]:
         if not mine(user, find_user(a.requester_name), is_admin(user)):
@@ -309,13 +350,13 @@ class ApprovalsInbox(APIView):
     def get(self, request):
         user = request.user
         found = []
-        for source in (nesting, attendance_requests, quotations, purchase, payments, design, approval_center):
+        for source in (nesting, attendance_requests, quotations, purchase, payments, design, payroll, approval_center):
             try:
                 found.extend(source(user))
             except Exception:
                 log.exception('approvals inbox: %s', source.__name__)
         history = []
-        for source in (history_quotations, history_nesting, history_purchase, history_attendance, history_design):
+        for source in (history_quotations, history_nesting, history_purchase, history_attendance, history_design, history_payroll):
             try:
                 history.extend(source(user))
             except Exception:

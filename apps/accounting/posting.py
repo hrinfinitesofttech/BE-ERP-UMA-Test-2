@@ -95,11 +95,33 @@ def party_ledger(kind, party_id, name):
 
 def bank_cash_ledger(mode='', name=''):
     mode = (mode or '').lower()
-    if 'cash' in mode and 'bank' not in mode:
+    raw = (name or '').strip()
+    is_cash = 'cash' in mode and 'bank' not in mode
+    if raw:
+        # Resolve explicit Ledger ID or BankAccount ID/label before falling back to ledger name lookup
+        if raw.isdigit():
+            by_id = Ledger.objects.filter(pk=int(raw)).first()
+            if by_id:
+                return by_id
+        from .models import BankAccount
+        ba = BankAccount.objects.filter(id__iexact=raw).first()
+        if ba:
+            for cand in (ba.account_name, f'{ba.bank_name} - {ba.account_number}' if ba.account_number else ba.bank_name, ba.bank_name):
+                if cand:
+                    found = Ledger.objects.filter(name__iexact=cand.strip()).first()
+                    if found:
+                        return found
+            target_group = 'Cash-in-hand' if (ba.account_type or '').lower() == 'cash' else 'Bank Accounts'
+            label = (ba.account_name or f'{ba.bank_name} - {ba.account_number}' if ba.account_number else ba.bank_name).strip()
+            return get_ledger(label, target_group, party_type='cash' if target_group == 'Cash-in-hand' else 'bank', party_id=ba.id)
+        existing = Ledger.objects.filter(name__iexact=raw).first()
+        if existing:
+            return existing
+        if is_cash:
+            return get_ledger(raw, 'Cash-in-hand', party_type='cash')
+        return get_ledger(raw, 'Bank Accounts', party_type='bank')
+    if is_cash:
         return get_ledger('Cash-in-hand', 'Cash-in-hand')
-    name = (name or '').strip()
-    if name:
-        return get_ledger(name, 'Bank Accounts', party_type='bank')
     return get_ledger('Bank Account (Main)', 'Bank Accounts')
 
 
@@ -112,10 +134,41 @@ def tax_ledgers(cgst, sgst, igst, kind):
     return out
 
 
+def _sync_bank_balances(ledger_ids):
+    """Keep BankAccount.current_balance synced with its matching Bank/Cash Ledger entries."""
+    if not ledger_ids:
+        return
+    try:
+        from django.db.models import Sum
+        from .models import BankAccount
+        ledgers = list(Ledger.objects.select_related('group').filter(pk__in=ledger_ids))
+        for led in ledgers:
+            gname = (led.group.name if led.group else '').lower()
+            if 'bank' not in gname and 'cash' not in gname:
+                continue
+            agg = LedgerEntry.objects.filter(ledger=led).aggregate(dr=Sum('debit'), cr=Sum('credit'))
+            opening = dec(led.opening_balance) if (led.opening_type or 'Dr') == 'Dr' else -dec(led.opening_balance)
+            bal = opening + dec(agg['dr']) - dec(agg['cr'])
+            lname = (led.name or '').strip()
+            for ba in BankAccount.objects.all():
+                cands = [
+                    (ba.account_name or '').strip().lower(),
+                    (ba.bank_name or '').strip().lower(),
+                    (f'{ba.bank_name} - {ba.account_number}' if ba.account_number else '').strip().lower(),
+                ]
+                if lname.lower() in [c for c in cands if c] or (ba.id and led.party_id == ba.id):
+                    if ba.current_balance != bal:
+                        ba.current_balance = bal
+                        ba.save(update_fields=['current_balance'])
+    except Exception:
+        log.exception('Bank balance sync failed')
+
+
 # --------------------------------------------------------------------------- core poster
 def post_lines(source_type, source_id, voucher_type, voucher_no, voucher_date, lines, narration=''):
     """lines: list of (ledger, debit, credit[, narration]). Replaces earlier postings of the same source."""
     with transaction.atomic():
+        old_lids = list(LedgerEntry.objects.filter(source_type=source_type, source_id=str(source_id)).values_list('ledger_id', flat=True))
         LedgerEntry.objects.filter(source_type=source_type, source_id=str(source_id)).delete()
         rows = []
         for ln in lines:
@@ -133,10 +186,13 @@ def post_lines(source_type, source_id, voucher_type, voucher_no, voucher_date, l
             LedgerEntry(voucher_type=voucher_type, voucher_no=voucher_no, voucher_date=voucher_date, ledger=r[0],
                         debit=r[1], credit=r[2], narration=r[3] or '', source_type=source_type, source_id=str(source_id))
             for r in rows])
+        _sync_bank_balances(set(old_lids) | {r[0].pk for r in rows})
 
 
 def unpost(source_type, source_id):
+    old_lids = list(LedgerEntry.objects.filter(source_type=source_type, source_id=str(source_id)).values_list('ledger_id', flat=True))
     LedgerEntry.objects.filter(source_type=source_type, source_id=str(source_id)).delete()
+    _sync_bank_balances(set(old_lids))
 
 
 def _skip(status):

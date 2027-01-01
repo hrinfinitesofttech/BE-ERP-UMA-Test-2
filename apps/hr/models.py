@@ -126,7 +126,9 @@ class LeaveBalance(models.Model):
         return f"{self.employee_name} - {self.leave_code}: {self.available_balance} days"
 
     def recalculate(self):
-        self.available_balance = max(0.0, float(self.total_credited) - float(self.used) - float(self.pending_approval))
+        from decimal import Decimal
+        avail = Decimal(str(self.total_credited or 0)) - Decimal(str(self.used or 0)) - Decimal(str(self.pending_approval or 0))
+        self.available_balance = max(Decimal('0.0'), avail.quantize(Decimal('0.1')))
         self.save()
 
 
