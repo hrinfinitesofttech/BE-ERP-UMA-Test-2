@@ -534,9 +534,30 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             )
             data['address'] = str(val).strip()
 
+        old_status = str(instance.status or '').strip()
         serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
+        new_status = str(serializer.instance.status or '').strip()
+        if old_status != new_status:
+            try:
+                u = request.user
+                if u and getattr(u, 'is_authenticated', False):
+                    AuditLog.objects.create(
+                        user_id=str(getattr(u, 'id', '') or ''),
+                        user_name=str(approver_name(u) or ''),
+                        role=str(getattr(u, 'role_name', '') or getattr(u, 'role_type', '') or ''),
+                        department=str(getattr(u, 'department_name', '') or ''),
+                        action='STATUS_CHANGE',
+                        module='CRM',
+                        page='Leads',
+                        record_id=str(serializer.instance.id or serializer.instance.lead_no or ''),
+                        old_value=old_status,
+                        new_value=new_status,
+                        notes=f'Lead status changed: {old_status} -> {new_status}',
+                    )
+            except Exception:
+                pass
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def partial_update(self, request, *args, **kwargs):
@@ -895,8 +916,10 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         )
 
         lead.converted_enquiry_id = enquiry.id
-        lead.status = 'requirement_received'
-        lead.save(update_fields=['converted_enquiry_id', 'status'])
+        lead.save(update_fields=['converted_enquiry_id'])
+        from .lead_status_sync import sync_leads
+        sync_leads([lead], allow_override_terminal=True)
+        lead.refresh_from_db()
 
         return Response({
             'success': True,
@@ -1036,13 +1059,14 @@ class EnquiryViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
 
-        # Update linked Lead with converted_enquiry_id
+        # Update linked Lead converted_enquiry_id (status auto-sync runs via post_save signal)
         if lead_id:
             enq_id = serializer.data.get('id') or data.get('id')
             Lead.objects.filter(models.Q(id=lead_id) | models.Q(lead_no=lead_id)).update(
                 converted_enquiry_id=enq_id,
-                status='requirement_received'
             )
+            from .lead_status_sync import sync_lead_ids
+            sync_lead_ids([lead_id], allow_override_terminal=True)
 
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
@@ -1392,23 +1416,16 @@ class QuotationViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             serializer.is_valid(raise_exception=True)
             self.perform_create(serializer)
 
-            # Update linked lead/customer/enquiry if provided
-            lead_id = data.get('lead_id') or data.get('leadId')
-            cust_id = data.get('customer_id') or data.get('customerId')
+            # Update linked enquiry quotation link (lead status auto-sync runs via post_save signal:
+            # draft/review/approved -> quotation_generated, sent -> quotation_sent)
             enq_id = data.get('enquiry_id') or data.get('enquiryId')
-            if lead_id:
-                Lead.objects.filter(models.Q(id=lead_id) | models.Q(lead_no=lead_id)).update(
-                    status='quotation_sent'
-                )
-            if cust_id:
-                Lead.objects.filter(converted_customer_id=cust_id).update(
-                    status='quotation_sent'
-                )
             if enq_id:
                 Enquiry.objects.filter(models.Q(id=enq_id) | models.Q(enquiry_no=enq_id)).update(
                     quotation_id=quo_num,
                     status='quotation_sent'
                 )
+                from .lead_status_sync import _sync_for_quotation
+                _sync_for_quotation(serializer.instance, created=True)
 
             return Response(serializer.data, status=status.HTTP_201_CREATED)
 

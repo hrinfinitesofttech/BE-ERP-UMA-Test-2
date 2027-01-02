@@ -212,6 +212,24 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
         cache_owner._lead_creator_map_cache = cmap
         return cmap
 
+    def _lead_lifecycle_map(self):
+        cache_owner = self.parent if isinstance(getattr(self, 'parent', None), serializers.ListSerializer) else self
+        lmap = getattr(cache_owner, '_lead_lifecycle_map_cache', None)
+        if lmap is not None:
+            return lmap
+        lmap = {}
+        try:
+            from .lead_status_sync import build_lead_lifecycle_map
+            if isinstance(getattr(self, 'parent', None), serializers.ListSerializer):
+                lead_items = list(self.parent.instance) if hasattr(self.parent, 'instance') and self.parent.instance is not None else []
+            else:
+                lead_items = [self.instance] if getattr(self, 'instance', None) is not None else []
+            lmap = build_lead_lifecycle_map(lead_items)
+        except Exception:
+            pass
+        cache_owner._lead_lifecycle_map_cache = lmap
+        return lmap
+
     def to_representation(self, instance):
         rep = super().to_representation(instance)
         rep['leadNo'] = instance.lead_no
@@ -234,6 +252,12 @@ class LeadSerializer(UniversalModelSerializerMixin, serializers.ModelSerializer)
         )
         rep['createdBy'] = creator_name
         rep['created_by'] = creator_name
+        lifecycle = self._lead_lifecycle_map().get(str(instance.id or '').strip()) or {}
+        rep['lifecycleStatus'] = lifecycle.get('status') or ''
+        rep['lifecycleLabel'] = lifecycle.get('label') or ''
+        rep['lifecycleRef'] = lifecycle.get('ref') or ''
+        rep['lifecycleLink'] = lifecycle.get('link') or ''
+        rep['lifecycleProgress'] = lifecycle.get('progress')
         rep['convertedCustomerId'] = instance.converted_customer_id
         rep['convertedEnquiryId'] = instance.converted_enquiry_id
         rep['convertedOpportunityId'] = instance.converted_opportunity_id
