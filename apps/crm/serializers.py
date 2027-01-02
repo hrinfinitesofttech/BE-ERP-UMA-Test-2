@@ -1522,14 +1522,6 @@ class SalesOrderSerializer(serializers.ModelSerializer):
         model = SalesOrder
         fields = '__all__'
 
-    def to_representation(self, instance):
-        rep = super().to_representation(instance)
-        effective_val = float(instance.order_value or instance.grand_total or instance.total_amount or 0)
-        rep['orderValue'] = effective_val
-        if not rep.get('grandTotal'):
-            rep['grandTotal'] = effective_val
-        return rep
-
     def to_internal_value(self, data):
         inst = getattr(self, 'instance', None)
         ret = {}
@@ -1616,10 +1608,24 @@ class SalesOrderSerializer(serializers.ModelSerializer):
         rep['targetDeliveryDate'] = instance.target_delivery_date
         rep['deliveryDate'] = instance.delivery_date or instance.target_delivery_date
         rep['items'] = instance.items or []
+        effective_val = float(instance.order_value or instance.grand_total or instance.total_amount or 0)
+        if effective_val <= 0 and (instance.customer_po_id or instance.customer_po_number):
+            try:
+                from .models import CustomerPO
+                po = (
+                    (instance.customer_po_id and CustomerPO.objects.filter(id=instance.customer_po_id).first())
+                    or (instance.customer_po_number and CustomerPO.objects.filter(po_number=instance.customer_po_number).first())
+                )
+                if po:
+                    effective_val = float(po.po_value or po.po_amount or 0)
+            except Exception:
+                pass
         rep['totalAmount'] = instance.total_amount
         rep['taxAmount'] = instance.tax_amount
-        rep['grandTotal'] = instance.grand_total
-        rep['orderValue'] = instance.order_value or instance.grand_total
+        rep['grandTotal'] = float(instance.grand_total or effective_val)
+        rep['grand_total'] = float(instance.grand_total or effective_val)
+        rep['orderValue'] = effective_val
+        rep['order_value'] = effective_val
         rep['paymentTerms'] = instance.payment_terms
         rep['billingAddress'] = instance.billing_address
         rep['shippingAddress'] = instance.shipping_address
