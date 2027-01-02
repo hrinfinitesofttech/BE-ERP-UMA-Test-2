@@ -38,7 +38,7 @@ class Command(BaseCommand):
 
         # 2. Numbering Settings
         numbering_data = [
-            {'id': 'num-1', 'module': 'CRM', 'doc_type': 'lead', 'prefix': 'LEAD-2026-', 'current_number': 105, 'digit_count': 4, 'sample_preview': 'LEAD-2026-0106'},
+            {'id': 'num-1', 'module': 'CRM', 'doc_type': 'lead', 'prefix': 'LEAD-', 'current_number': 105, 'digit_count': 4, 'sample_preview': 'LEAD-0106'},
             {'id': 'num-2', 'module': 'CRM', 'doc_type': 'enquiry', 'prefix': 'ENQ-2026-', 'current_number': 68, 'digit_count': 4, 'sample_preview': 'ENQ-2026-0069'},
             {'id': 'num-3', 'module': 'CRM', 'doc_type': 'opportunity', 'prefix': 'OPP-2026-', 'current_number': 54, 'digit_count': 4, 'sample_preview': 'OPP-2026-0055'},
             {'id': 'num-4', 'module': 'CRM', 'doc_type': 'quotation', 'prefix': 'QT-2026-', 'current_number': 132, 'digit_count': 4, 'sample_preview': 'QT-2026-0133'},

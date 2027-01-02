@@ -50,8 +50,12 @@ class NumberingSetting(models.Model):
 
     def resolved_prefix(self, today=None):
         """The prefix with the year filled in: {YY} becomes 26 and {YYYY} becomes 2026 (UTF-{YY}- gives UTF-26-)."""
+        import re
         d = today or date.today()
-        return (self.prefix or '').replace('{YYYY}', str(d.year)).replace('{YY}', f'{d.year % 100:02d}')
+        prefix = (self.prefix or '').replace('{YYYY}', str(d.year)).replace('{YY}', f'{d.year % 100:02d}')
+        if self.doc_type == 'lead' and re.match(r'^LEAD-\d{4}-$', prefix):
+            return 'LEAD-'
+        return prefix
 
     def generate_next_number(self, increment=True):
         prefix = self.resolved_prefix()

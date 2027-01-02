@@ -551,22 +551,31 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
     def _next_free_lead_code(self):
         import re
         num_setting = NumberingSetting.objects.filter(doc_type='lead').first()
-        if num_setting:
-            code = num_setting.generate_next_number(increment=True)
-            while Lead.all_objects.filter(Q(id=code) | Q(lead_no=code)).exists():
-                code = num_setting.generate_next_number(increment=True)
-            return code
         all_ids = list(Lead.all_objects.values_list('id', flat=True)) + list(Lead.all_objects.values_list('lead_no', flat=True))
         max_num = 0
         for lid in all_ids:
-            m = re.search(r'(\d+)$', str(lid))
+            m = re.match(r'^LEAD-(?:\d{4}-)?(\d+)$', str(lid or '').strip())
             if m:
                 max_num = max(max_num, int(m.group(1)))
-        num = max(max_num + 1, Lead.all_objects.count() + 1)
-        code = f"LEAD-2026-{num:04d}"
+        prefix = 'LEAD-'
+        digit_count = 4
+        suffix = ''
+        setting_current = 0
+        if num_setting:
+            prefix = num_setting.resolved_prefix() or 'LEAD-'
+            digit_count = num_setting.digit_count or 4
+            suffix = num_setting.suffix or ''
+            setting_current = num_setting.current_number or 0
+        num = max(max_num, setting_current, Lead.all_objects.count()) + 1
+        code = f"{prefix}{num:0{digit_count}d}{suffix}"
         while Lead.all_objects.filter(Q(id=code) | Q(lead_no=code)).exists():
             num += 1
-            code = f"LEAD-2026-{num:04d}"
+            code = f"{prefix}{num:0{digit_count}d}{suffix}"
+        if num_setting:
+            num_setting.prefix = prefix
+            num_setting.current_number = num
+            num_setting.sample_preview = code
+            num_setting.save(update_fields=['prefix', 'current_number', 'sample_preview'])
         return code
 
     def create(self, request, *args, **kwargs):
@@ -621,13 +630,19 @@ class LeadViewSet(SoftDeleteViewSetMixin, viewsets.ModelViewSet):
             if not data.get('contact_person'):
                 data['contact_person'] = str(data.get('contactPerson') or data.get('contact') or '').strip()
 
+            import re
             lead_val = data.get('lead_no') or data.get('lead_number') or data.get('leadNumber') or data.get('leadNo') or data.get('id')
-            if lead_val:
-                data['lead_no'] = str(lead_val).strip()
-                if not data.get('id'):
+            raw_lead_str = str(lead_val).strip() if lead_val else ''
+            raw_id_str = str(data.get('id') or '').strip()
+            has_legacy_year = bool(
+                re.match(r'^LEAD-\d{4}-\d+$', raw_lead_str) or re.match(r'^LEAD-\d{4}-\d+$', raw_id_str)
+            )
+            if lead_val and not has_legacy_year:
+                data['lead_no'] = raw_lead_str
+                if not raw_id_str:
                     data['id'] = data['lead_no']
                 else:
-                    data['id'] = str(data['id']).strip()
+                    data['id'] = raw_id_str
             else:
                 code = self._next_free_lead_code()
                 data['id'] = code

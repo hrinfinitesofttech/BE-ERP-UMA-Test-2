@@ -113,7 +113,7 @@ class NumberingSettingViewSet(viewsets.ModelViewSet):
         setting = NumberingSetting.objects.filter(doc_type=doc_type).first()
         if not setting:
             # Auto-create fallback numbering setting
-            prefix = f"{doc_type.upper()[:3]}-2026-"
+            prefix = 'LEAD-' if doc_type == 'lead' else f"{doc_type.upper()[:3]}-2026-"
             setting = NumberingSetting.objects.create(
                 id=f"num-{doc_type}",
                 module='General',

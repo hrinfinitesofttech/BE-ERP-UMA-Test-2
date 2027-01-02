@@ -62,7 +62,7 @@ class Phase1ApiTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data['docType'], 'lead')
-        self.assertEqual(data['nextNumber'], 'LEAD-2026-0105')
+        self.assertEqual(data['nextNumber'], 'LEAD-0105')
 
 
 class SecurityHardeningTests(TestCase):

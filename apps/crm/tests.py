@@ -35,7 +35,7 @@ class Phase2CrmApiTestCase(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 201)
         data = response.json()
-        self.assertTrue(data['leadNo'].startswith('LEAD-2026-'))
+        self.assertRegex(data['leadNo'], r'^LEAD-\d{4,}$')
         self.assertEqual(data['companyName'], 'Adani Ports & Special Economic Zone')
 
     def test_convert_lead_to_customer(self):
