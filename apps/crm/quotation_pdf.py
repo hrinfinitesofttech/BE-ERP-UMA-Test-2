@@ -539,18 +539,9 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
         Paragraph("Email: sales@umatechnofab.com • Web: www.umatechnofab.com", styles['CompanyDetails']),
     ]
 
-    right_meta = [
-        Paragraph("COMMERCIAL QUOTATION", styles['DocBadge']),
-        Spacer(1, 1 * mm),
-        Paragraph(f"<b>Quotation No:</b> {quotation_number}", styles['DocMeta']),
-        Paragraph(f"<b>Revision:</b> {cur_rev_num}", styles['DocMeta']),
-        Paragraph(f"<b>Date:</b> {format_day(rev_date) if rev_date else 'Today'}", styles['DocMeta']),
-        Paragraph(f"<b>Valid Until:</b> {format_day(valid_until)}", styles['DocMeta']),
-    ]
-
     header_table = Table(
-        [[logo_flowable(29 * mm), left_letterhead, right_meta]],
-        colWidths=[33 * mm, printable_width - 87 * mm, 54 * mm]
+        [[logo_flowable(29 * mm), left_letterhead]],
+        colWidths=[33 * mm, printable_width - 33 * mm]
     )
     header_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
@@ -600,12 +591,12 @@ def generate_quotation_pdf(quotation, active_revision=None, payload=None) -> byt
     ])
 
     right_card = [
-        Paragraph("PROPOSAL INFORMATION", styles['CardHeading']),
+        Paragraph("COMMERCIAL QUOTATION", styles['CardHeading']),
         Spacer(1, 1 * mm),
-        Paragraph(f"Equipment Scope: <b>{machine_product}</b>", styles['CardBody']),
-        Paragraph(f"Prepared By: <b>{prepared_by}</b>", styles['CardBody']),
-        Paragraph(f"Approval Status: <b>{'Approved' if approved_by else 'Official Proposal'}</b>", styles['CardBody']),
-        Paragraph(f"Linked Enquiry: {enquiry_id or 'Direct Commercial'}", styles['CardBodyMuted']),
+        Paragraph(f"Quotation No: <b>{quotation_number}</b>", styles['CardBody']),
+        Paragraph(f"Revision: <b>{cur_rev_num}</b>", styles['CardBody']),
+        Paragraph(f"Date: <b>{format_day(rev_date) if rev_date else 'Today'}</b>", styles['CardBody']),
+        Paragraph(f"Valid Until: <b>{format_day(valid_until)}</b>", styles['CardBody']),
     ]
 
     card_table = Table(
