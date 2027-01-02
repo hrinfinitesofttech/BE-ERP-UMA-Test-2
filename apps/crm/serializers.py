@@ -846,6 +846,20 @@ class OpportunitySerializer(serializers.ModelSerializer):
             'quotation_id',
         ]
 
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        rep['opportunityNo'] = instance.opportunity_no
+        rep['leadId'] = instance.lead_id
+        rep['customerId'] = instance.customer_id
+        rep['customerName'] = instance.customer_name
+        rep['machineProduct'] = instance.machine_product
+        rep['estimatedValue'] = float(instance.estimated_value or 0)
+        rep['expectedClosingDate'] = instance.expected_closing_date
+        rep['salesPersonId'] = instance.sales_person_id
+        rep['salesPersonName'] = instance.sales_person_name
+        rep['quotationId'] = instance.quotation_id
+        return rep
+
 
 class FollowUpSerializer(serializers.ModelSerializer):
     class Meta:
@@ -1507,6 +1521,14 @@ class SalesOrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = SalesOrder
         fields = '__all__'
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        effective_val = float(instance.order_value or instance.grand_total or instance.total_amount or 0)
+        rep['orderValue'] = effective_val
+        if not rep.get('grandTotal'):
+            rep['grandTotal'] = effective_val
+        return rep
 
     def to_internal_value(self, data):
         inst = getattr(self, 'instance', None)
